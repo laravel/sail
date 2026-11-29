@@ -51,9 +51,9 @@ RUN apt-get update && apt-get upgrade -y \
         php8.6-ldap \
         php8.6-msgpack \
         php8.6-igbinary \
-        #php8.6-redis \
+        php8.6-redis \
         #php8.6-swoole \
-        #php8.6-memcached \
+        php8.6-memcached \
         php8.6-pcov \
         php8.6-imagick \
         #php8.6-xdebug \
