@@ -18,6 +18,12 @@ Laravel Sail is inspired by and derived from [Vessel](https://github.com/shippin
 
 Documentation for Sail can be found on the [Laravel website](https://laravel.com/docs/sail).
 
+## Application Runtimes
+
+Sail supports local development with Laravel PHP, Rust, and Go. Use Composer, Cargo, or Go modules to install Sail in an existing application. Each framework provides `sail:install`, `sail:add`, and `sail:publish`.
+
+See the [runtime setup guide](docs/runtimes.md) for registration, service selection, ports, and package-manager commands. Existing PHP applications continue to use `php artisan sail:install` and `./vendor/bin/sail`.
+
 ## Contributing
 
 Thank you for considering contributing to Sail! You can read the contribution guide [here](.github/CONTRIBUTING.md).

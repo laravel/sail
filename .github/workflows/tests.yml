@@ -11,6 +11,93 @@ permissions:
   contents: read
 
 jobs:
+  installation:
+    name: Installation and command forwarding
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: '8.5'
+          coverage: none
+      - run: composer install --prefer-dist --no-interaction --no-progress
+      - run: python3 tests/standalone-install.py
+      - run: bash tests/runtime-commands.sh
+      - run: bash tests/runtime-start.sh
+      - run: bash tests/service-catalog.sh
+      - run: bash tests/create-example.sh php "$RUNNER_TEMP/sail-php"
+
+  standalone:
+    runs-on: ubuntu-latest
+    name: ${{ matrix.runtime }} - package, framework commands and application
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [rust, go]
+    env:
+      APP_PORT: 18080
+      VITE_PORT: 15173
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: sail
+      - name: Set up the Rust starter's toolchain
+        if: matrix.runtime == 'rust'
+        run: |
+          rustup toolchain install 1.99 --profile minimal
+          echo 'RUSTUP_TOOLCHAIN=1.99' >> "$GITHUB_ENV"
+      - name: Create the application and exercise its registered framework commands
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/sail-host-target
+          CARGO_BUILD_BUILD_DIR: ${{ runner.temp }}/sail-host-target
+        run: |
+          bash sail/tests/create-example.sh "${{ matrix.runtime }}" app
+          cd app
+          if [[ "${{ matrix.runtime }}" == rust ]]; then
+            python3 ../sail/tests/framework-prompt.py cargo run --locked --quiet --
+          else
+            go build -o "$RUNNER_TEMP/laravel" .
+            python3 ../sail/tests/framework-prompt.py "$RUNNER_TEMP/laravel"
+          fi
+          if [[ -d "$CARGO_TARGET_DIR" ]]; then rm -rf "$CARGO_TARGET_DIR"; fi
+      - name: Install Sail using Cargo
+        if: matrix.runtime == 'rust'
+        working-directory: app
+        run: |
+          cargo test --locked --manifest-path ../sail/Cargo.toml
+          cargo package --locked --manifest-path ../sail/Cargo.toml --target-dir "$RUNNER_TEMP/sail-dist"
+          mkdir "$RUNNER_TEMP/sail-crate"
+          tar -xzf "$RUNNER_TEMP"/sail-dist/package/laravel-sail-*.crate --strip-components=1 -C "$RUNNER_TEMP/sail-crate"
+          cargo install --locked --path "$RUNNER_TEMP/sail-crate" --root "$RUNNER_TEMP/sail-tools"
+          bash ../sail/tests/packaged-installer.sh rust "$RUNNER_TEMP/sail-tools/bin/sail-install"
+      - name: Exercise the installed Go tool
+        if: matrix.runtime == 'go'
+        working-directory: app
+        run: |
+          (cd ../sail && go test ./...)
+          bash ../sail/tests/packaged-installer.sh go "$(go tool -n sail-install)"
+      - name: Exercise dependency management, application tests, HMR and API-only boot
+        working-directory: app
+        run: bash ../sail/tests/application-smoke.sh
+      - name: Reinstall without rewriting project configuration
+        working-directory: app
+        run: |
+          before=$(sha256sum .env compose.yaml .sail/runtime)
+          ../sail/bin/sail install
+          test "$before" = "$(sha256sum .env compose.yaml .sail/runtime)"
+      - name: Show logs on failure
+        if: failure()
+        working-directory: app
+        run: docker compose logs --tail 100
+      - name: Stop containers
+        if: always() && hashFiles('app/compose.yaml') != ''
+        working-directory: app
+        run: docker compose down -v
+
   tests:
     runs-on: ubuntu-latest
 
@@ -45,7 +132,7 @@ jobs:
           coverage: none
 
       - name: Create a new laravel application
-        run: composer create-project laravel/laravel app ${{ matrix.laravel == 13 && 'dev-master' || format('{0}.x', matrix.laravel) }} --remove-vcs --no-interaction --prefer-dist
+        run: composer create-project laravel/laravel app '${{ matrix.laravel }}.*' --remove-vcs --no-interaction --prefer-dist
 
       - name: Link Sail Repository
         run: |
@@ -57,7 +144,11 @@ jobs:
       - name: Install Sail into App
         run: |
           php artisan sail:install --php=${{ matrix.php }} --no-interaction
+          ../sail/bin/sail install --runtime php
+          php artisan sail:add memcached --no-interaction
           php artisan sail:publish --no-interaction
+          test -f docker/${{ matrix.php }}/Dockerfile
+          test ! -e docker/standalone
         working-directory: app
 
       - name: Remove Sail
@@ -73,7 +164,9 @@ jobs:
         working-directory: app
 
       - name: Run Tests in Sail Container
-        run: ../sail/bin/sail test
+        run: |
+          ../sail/bin/sail laravel route:list
+          ../sail/bin/sail test
         working-directory: app
 
       - name: Stop Sail Container

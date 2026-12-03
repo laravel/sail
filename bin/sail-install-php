@@ -1,0 +1,158 @@
+# shellcheck shell=bash
+# Sourced by sail-install after selecting PHP. Keep the vendor Sail binary
+# untouched; Artisan remains responsible for creating the PHP configuration.
+
+php_find_compose() {
+    compose=
+    local name
+    for name in "${compose_names[@]}"; do
+        present "$name" || continue
+        [[ ! "$compose" ]] || die "Multiple Compose files found: $compose, $name."
+        regular "$name" || die "Refusing non-regular Compose path: $name."
+        compose=$name
+    done
+}
+
+php_cleanup() {
+    local result=$? name
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e
+    # Never unlink a caller's launcher, even if it appeared during Artisan.
+    if [[ "$committed" != yes && sail -ef "$stage/sail" ]]; then rm -f sail || recovery_failed=yes; fi
+    if [[ "$committed" != yes && "$snapshot" == yes ]]; then
+        for name in "${new_files[@]}"; do
+            if regular "$name"; then rm -f "$name" || recovery_failed=yes; fi
+        done
+        for name in "${backups[@]}"; do
+            if [[ -d "$name" ]] || ! mv -f "$stage/$name" "$name"; then recovery_failed=yes; fi
+        done
+        if [[ "$created_devdir" == yes ]]; then rmdir .devcontainer || recovery_failed=yes; fi
+    fi
+    if [[ "$recovery_failed" == yes ]]; then
+        echo "sail $action: Could not restore all files. Remaining backups are in $stage." >&2
+        exit 1
+    fi
+    rm -rf -- "$stage" || exit 1
+    exit "$result"
+}
+
+php_interrupted() {
+    trap '' HUP INT TERM
+    if [[ "$artisan_pid" ]]; then
+        kill -TERM "$artisan_pid" 2>/dev/null || :
+        wait "$artisan_pid" 2>/dev/null || :
+    fi
+    die 'Installation interrupted.'
+}
+
+php_artisan() {
+    local status=0
+    # wait is interruptible; a foreground command would defer our TERM trap
+    # throughout an Artisan prompt or Docker build. Keep the caller's stdin.
+    php artisan "$@" <&0 &
+    artisan_pid=$!
+    wait "$artisan_pid" || status=$?
+    artisan_pid=
+    return "$status"
+}
+
+php_sail() {
+    local action=$1
+    shift
+    # Share the lock with the compiled-runtime installer (mixed-manifest apps
+    # may have two explicit runtime requests racing to create the same files).
+    local stage=.sail-runtime.lock committed=no snapshot=no recovery_failed=no created_devdir=no
+    local devcontainer=no interactive=yes existing_launcher=no artisan_pid='' compose name
+    local compose_names=(compose.yaml compose.yml docker-compose.yaml docker-compose.yml)
+    local options=() backups=() new_files=()
+    if [[ "$action" == install ]]; then
+        while (($#)); do
+            case "$1" in
+                --with|--php)
+                    (($# >= 2)) && [[ "$2" != -* ]] || die "$1 requires a value."
+                    options+=("$1=$2"); shift ;;
+                --with=*|--php=*) options+=("$1") ;;
+                --devcontainer) options+=("$1"); devcontainer=yes ;;
+                --no-interaction|-n) options+=(--no-interaction); interactive=no ;;
+                *) die "Unrecognized PHP install option: $1" ;;
+            esac
+            shift
+        done
+    else
+        options=("$@")
+        for name in "$@"; do case "$name" in --no-interaction|-n) interactive=no ;; esac; done
+    fi
+
+    [[ -f artisan && -f vendor/bin/sail && -x vendor/bin/sail ]] ||
+        die "Install the project's Composer dependencies, including laravel/sail (composer require laravel/sail --dev), before installing PHP Sail."
+    (umask 077; mkdir "$stage") 2>/dev/null || die "Another installation is in progress or $stage cannot be created."
+    trap php_cleanup EXIT
+    trap php_interrupted HUP INT TERM
+    ! present .sail || die 'Conflicting .sail installation; nothing was changed.'
+    php_find_compose
+    if [[ "$action" == install ]] && present sail; then
+        if [[ ! "$compose" || ! -x sail ]] || ! regular sail || ! cmp -s sail <(php_launcher); then
+            die 'Refusing to replace existing or incomplete ./sail launcher.'
+        fi
+        existing_launcher=yes
+    fi
+    if [[ "$compose" ]]; then
+        # shellcheck disable=SC2016 # PHP variables, not shell variables.
+        php -r 'require "vendor/autoload.php";
+            $c = Symfony\Component\Yaml\Yaml::parseFile($argv[1]);
+            exit(is_array($c["services"]["laravel.test"] ?? null) ? 0 : 1);' "$compose" ||
+            die "Cannot identify a Laravel Sail service in $compose; file preserved."
+    fi
+    if [[ "$action" == install ]]; then
+        if [[ "$compose" ]] && ((${#options[@]})); then
+            echo "Kept $compose unchanged; Artisan install options apply only to a fresh installation."
+        fi
+        php_launcher > "$stage/sail"
+        chmod 755 "$stage/sail"
+    elif [[ ! "$compose" ]]; then
+        die "No Sail Compose file found. Run sail install first."
+    fi
+
+    if [[ ! -t 0 && "$interactive" == yes ]]; then options+=(--no-interaction); fi
+    if [[ "$action" == add || ( "$action" == install && ! "$compose" ) ]]; then
+        regular .env || die 'Configure a regular .env file for the PHP application first.'
+        for name in .env phpunit.xml phpunit.xml.dist "${compose_names[@]}"; do
+            if present "$name"; then
+                regular "$name" || die "Refusing non-regular $name."
+                cp -p "$name" "$stage/$name"
+                backups+=("$name")
+            else
+                new_files+=("$name")
+            fi
+        done
+        if [[ "$devcontainer" == yes ]]; then
+            if { present .devcontainer && [[ ! -d .devcontainer || -L .devcontainer ]]; } ||
+                    present .devcontainer/devcontainer.json; then
+                die 'Refusing to overwrite an existing devcontainer configuration.'
+            fi
+            new_files+=(.devcontainer/devcontainer.json)
+        fi
+        snapshot=yes
+        if [[ "$devcontainer" == yes ]] && ! present .devcontainer; then
+            mkdir .devcontainer
+            created_devdir=yes
+        fi
+        php_artisan "sail:$action" "${options[@]}" || die "Artisan returned a non-zero exit status."
+        php_find_compose
+        [[ "$compose" ]] || die 'Artisan did not create a Compose file; no launcher installed.'
+    elif [[ "$action" == publish ]]; then
+        php_artisan sail:publish "${options[@]}"
+    fi
+    if [[ "$action" == install ]]; then
+        if [[ "$existing_launcher" != yes ]]; then
+            present sail && die 'Refusing to replace existing or incomplete ./sail launcher.'
+            ln "$stage/sail" sail
+        fi
+        committed=yes
+        echo 'Sail is configured for php. Start it with ./sail up -d.'
+    else
+        committed=yes
+    fi
+    exit 0
+}

@@ -1,0 +1,32 @@
+include:
+    - path:
+          - .sail/services.yaml
+          - .sail/services.local.yaml
+      project_directory: .
+
+services:
+    laravel.test:
+        extends:
+            file: .sail/app.yaml
+            service: laravel.test
+        init: true
+        environment:
+            SAIL_RUNTIME: __SAIL_RUNTIME__
+            LARAVEL_SAIL: "1"
+            APP_ENV: local
+            APP_URL: http://localhost:${APP_PORT:-8000}
+            SERVER_HOST: 0.0.0.0
+            SERVER_PORT: "8000"
+            VITE_PORT: ${VITE_PORT:-5173}
+            CARGO_BUILD_JOBS: "4"
+        networks:
+            - sail
+        ports:
+            - "127.0.0.1:${APP_PORT:-8000}:8000"
+        volumes:
+            - .:/app
+            - node_modules:/app/node_modules
+            - tool_cache:/home/sail/.cache
+volumes:
+    node_modules:
+    tool_cache:
