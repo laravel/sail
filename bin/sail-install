@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Install Sail into the Laravel application in the current directory."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack
+
+
+BIN = Path(__file__).resolve().parent
+ASSETS = BIN.parent / "runtimes" / "standalone"
+COMPOSE_NAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+PHP_LAUNCHER = b"""#!/usr/bin/env bash
+if [ "${1:-}" = laravel ]; then
+    shift
+    set -- artisan "$@"
+fi
+exec ./vendor/bin/sail "$@"
+"""
+
+
+class InstallError(Exception):
+    pass
+
+
+def interrupted(signum, frame):
+    raise InstallError("Installation interrupted.")
+
+
+def present(path):
+    return os.path.lexists(path)
+
+
+def regular(path):
+    return path.is_file() and not path.is_symlink()
+
+
+def detects_php():
+    with open("composer.json", encoding="utf-8-sig") as manifest:
+        dependencies = json.load(manifest).get("require", {})
+        return isinstance(dependencies, dict) and "laravel/framework" in dependencies
+
+
+def detects_rust():
+    try:
+        import tomllib
+    except ImportError:
+        raise InstallError("Reading Cargo.toml requires Python 3.11 or newer.") from None
+    with open("Cargo.toml", "rb") as manifest:
+        cargo = tomllib.load(manifest)
+    if "package" not in cargo:
+        return False
+    for section in (cargo, *cargo.get("target", {}).values()):
+        for name, dependency in section.get("dependencies", {}).items():
+            package = dependency.get("package", name) if isinstance(dependency, dict) else name
+            if package == "laravel-rust":
+                return True
+    return False
+
+
+def detects_go():
+    in_require = False
+    for line in Path("go.mod").read_text().splitlines():
+        directive, _, comment = line.partition("//")
+        tokens = directive.split()
+        if tokens == ["require", "("]:
+            in_require = True
+        elif tokens == [")"]:
+            in_require = False
+        else:
+            dep = tokens if in_require else tokens[1:] if tokens[:1] == ["require"] else []
+            if len(dep) == 2 and dep[0].strip('"`') == "go.laravel.com" and comment.strip() != "indirect":
+                return True
+    return False
+
+
+def select_runtime(requested):
+    candidates = []
+    for runtime, manifest, detect in (
+        ("php", "composer.json", detects_php),
+        ("rust", "Cargo.toml", detects_rust),
+        ("go", "go.mod", detects_go),
+    ):
+        if (requested is None or requested == runtime) and Path(manifest).is_file():
+            try:
+                if detect():
+                    candidates.append(runtime)
+            except (ValueError, AttributeError, TypeError) as error:
+                raise InstallError(f"Cannot read {manifest}: {error}") from error
+    if not candidates:
+        raise InstallError("No matching Laravel application. Run from the application root with "
+                           "laravel/framework, laravel-rust, or go.laravel.com as a dependency.")
+    if len(candidates) > 1:
+        raise InstallError(f"Detected {', '.join(candidates)}. Choose one with --runtime.")
+    return candidates[0]
+
+
+def compose_file():
+    files = [Path(name) for name in COMPOSE_NAMES if present(name)]
+    if len(files) > 1:
+        raise InstallError(f"Multiple Compose files found: {', '.join(map(str, files))}.")
+    if files and not regular(files[0]):
+        raise InstallError(f"Refusing non-regular Compose path: {files[0]}.")
+    return files[0] if files else None
+
+
+def publish(staged, destination, rollback):
+    # Hard-linking a staged file publishes it atomically, without replacing an existing name.
+    os.link(staged, destination)
+    rollback.callback(destination.unlink)
+
+
+def install_compiled(runtime, compose):
+    local = Path(".sail")
+    launcher = Path("sail")
+    files = ("Dockerfile", "start", "vite.mjs")
+    if present(local):
+        complete = (compose and regular(launcher) and os.access(launcher, os.X_OK)
+                    and all(regular(local / name) for name in files))
+        if not complete:
+            raise InstallError("Conflicting or incomplete .sail installation; nothing was changed.")
+        return
+    if compose or present(launcher):
+        raise InstallError(f"Refusing to overwrite existing {compose or './sail'}.")
+    with tempfile.TemporaryDirectory(dir=".") as scratch, ExitStack() as rollback:
+        stage = Path(scratch)
+        shutil.copy2(BIN / "sail", stage / "sail")
+        for name in files:
+            shutil.copy2(ASSETS / name, stage / name)
+        template = (ASSETS / "compose.yaml").read_text()
+        (stage / "compose.yaml").write_text(template.replace("__SAIL_RUNTIME__", runtime))
+        (stage / "runtime").write_text(runtime + "\n")
+        local.mkdir()
+        rollback.callback(local.rmdir)
+        for name in files:
+            publish(stage / name, local / name, rollback)
+        publish(stage / "sail", launcher, rollback)
+        publish(stage / "compose.yaml", Path("compose.yaml"), rollback)
+        publish(stage / "runtime", local / "runtime", rollback)
+        rollback.pop_all()
+
+
+def php_launcher(path):
+    return regular(path) and os.access(path, os.X_OK) and path.read_bytes() == PHP_LAUNCHER
+
+
+def remove_generated_file(path):
+    if regular(path):
+        path.unlink()
+
+
+def run_artisan(stage, rollback, options):
+    if not regular(Path(".env")):
+        raise InstallError("Configure a regular .env file for the PHP application first.")
+    for name in ("phpunit.xml", "phpunit.xml.dist"):
+        if present(name) and not regular(Path(name)):
+            raise InstallError(f"Refusing non-regular {name}.")
+    if "--devcontainer" in options:
+        folder = Path(".devcontainer")
+        config = folder / "devcontainer.json"
+        if (present(folder) and (folder.is_symlink() or not folder.is_dir())) or present(config):
+            raise InstallError("Refusing to overwrite an existing devcontainer configuration.")
+        if not present(folder):
+            folder.mkdir()
+            rollback.callback(folder.rmdir)
+        rollback.callback(remove_generated_file, config)
+    for name in (*COMPOSE_NAMES, "phpunit.xml"):
+        if not present(name):
+            rollback.callback(remove_generated_file, Path(name))
+    # Keep Artisan's selected service settings on success; roll them back if
+    # scaffolding or publishing the launcher fails.
+    for name in (".env", "phpunit.xml", "phpunit.xml.dist"):
+        if present(name):
+            saved = stage / name
+            shutil.copy2(name, saved)
+            rollback.callback(os.replace, saved, name)
+    if not sys.stdin.isatty() and "--no-interaction" not in options:
+        options.append("--no-interaction")
+    subprocess.run(["php", "artisan", "sail:install", *options], check=True)
+    if not compose_file():
+        raise InstallError("Artisan did not create a Compose file; no launcher installed.")
+
+
+def install_php(compose, options):
+    launcher = Path("sail")
+    if present(launcher) and not (php_launcher(launcher) and compose):
+        raise InstallError("Refusing to replace existing or incomplete ./sail launcher.")
+    if not (Path("artisan").is_file() and Path("vendor/bin/sail").is_file()
+            and os.access("vendor/bin/sail", os.X_OK)):
+        raise InstallError("Install the project's Composer dependencies, including laravel/sail "
+                           "(composer require laravel/sail --dev), before installing PHP Sail.")
+    if compose:
+        # Use the same YAML parser as Artisan; don't adopt an unrelated Compose environment.
+        check = ('require "vendor/autoload.php"; '
+                 '$c = Symfony\\Component\\Yaml\\Yaml::parseFile($argv[1]); '
+                 'exit(is_array($c["services"]["laravel.test"] ?? null) ? 0 : 1);')
+        if subprocess.run(["php", "-r", check, str(compose)]).returncode:
+            raise InstallError(f"Cannot identify a Laravel Sail service in {compose}; file preserved.")
+        if options:
+            print(f"Kept {compose} unchanged; Artisan install options apply only to a fresh installation.")
+        if present(launcher):
+            return
+    with tempfile.TemporaryDirectory(dir=".") as scratch, ExitStack() as rollback:
+        stage = Path(scratch)
+        script = stage / "sail"
+        script.write_bytes(PHP_LAUNCHER)
+        script.chmod(0o755)
+        if not compose:
+            run_artisan(stage, rollback, options)
+        publish(script, launcher, rollback)
+        rollback.pop_all()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="sail install", description=__doc__, allow_abbrev=False)
+    parser.add_argument("--runtime", choices=("php", "rust", "go"))
+    php = parser.add_argument_group("options passed to Artisan on a fresh PHP installation")
+    php.add_argument("--with", dest="services", metavar="SERVICES")
+    php.add_argument("--php", metavar="VERSION")
+    php.add_argument("--devcontainer", action="store_true")
+    php.add_argument("--no-interaction", "-n", action="store_true")
+    args = parser.parse_args()
+    options = []
+    if args.services is not None:
+        options.append("--with=" + args.services)
+    if args.php is not None:
+        options.append("--php=" + args.php)
+    if args.devcontainer:
+        options.append("--devcontainer")
+    if args.no_interaction:
+        options.append("--no-interaction")
+    # Two concurrent Artisan processes must not stage or restore each other's .env.
+    directory = os.open(".", os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise InstallError("Another installation is in progress.") from None
+    try:
+        signal.signal(signal.SIGTERM, interrupted)
+        signal.signal(signal.SIGHUP, interrupted)
+        install(args.runtime, options)
+    finally:
+        os.close(directory)
+
+
+def install(runtime, options):
+    marker = Path(".sail/runtime")
+    if present(".sail"):
+        if Path(".sail").is_symlink() or not regular(marker):
+            raise InstallError("Conflicting or incomplete .sail installation; nothing was changed.")
+        saved = marker.read_bytes()
+        if saved not in (b"go\n", b"rust\n"):
+            raise InstallError("Unrecognized .sail/runtime; nothing was changed.")
+        installed = saved.decode().strip()
+        if runtime and runtime != installed:
+            raise InstallError(f"This project is already configured for {installed}, not {runtime}.")
+        runtime = installed
+    elif php_launcher(Path("sail")):
+        if runtime and runtime != "php":
+            raise InstallError(f"This project is already configured for php, not {runtime}.")
+        runtime = "php"
+    runtime = select_runtime(runtime)
+    compose = compose_file()
+    if runtime == "php":
+        install_php(compose, options)
+    else:
+        if options:
+            raise InstallError("Artisan install options apply only to PHP applications.")
+        install_compiled(runtime, compose)
+    print(f"Sail is configured for {runtime}. Start it with ./sail up -d.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("sail install: Installation interrupted.")
+    except (InstallError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"sail install: {error}")
