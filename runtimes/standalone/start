@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+deps=$(sha256sum package-lock.json package.json)
+if [[ ! -x node_modules/.bin/concurrently || "$deps" != "$(cat node_modules/.sail-deps 2>/dev/null || true)" ]]; then
+    npm ci --no-audit --no-fund
+    printf '%s\n' "$deps" > node_modules/.sail-deps
+fi
+
+case "$SAIL_RUNTIME" in
+    rust)
+        [[ -f Cargo.lock ]] || cargo generate-lockfile
+        cli=(cargo run --locked --)
+        ;;
+    go) cli=(go run .) ;;
+    *) echo "Unsupported runtime: $SAIL_RUNTIME" >&2; exit 1 ;;
+esac
+if [[ ! -f .env ]]; then
+    (umask 077; cp .env.example .env)
+fi
+if ! node --env-file=.env -e 'process.exit(process.env.APP_KEY ? 0 : 1)'; then
+    "${cli[@]}" key:generate
+fi
+"${cli[@]}" migrate
+
+trap 'rm -f public/hot' EXIT
+node_modules/.bin/concurrently --kill-others --names server,queue,vite \
+    'npm run dev:server' 'npm run dev:queue' 'node .sail/vite.mjs' &
+dev=$!
+trap 'kill -TERM "$dev" 2>/dev/null || true' TERM INT
+wait "$dev"

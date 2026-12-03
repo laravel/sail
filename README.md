@@ -18,6 +18,27 @@ Laravel Sail is inspired by and derived from [Vessel](https://github.com/shippin
 
 Documentation for Sail can be found on the [Laravel website](https://laravel.com/docs/sail).
 
+## Choose an application runtime
+
+If you already use `php artisan sail:install` and `./vendor/bin/sail`, keep using them. The standalone installer is an alternative for **existing Laravel applications**. It uses Python 3 (3.11+ for Rust manifest detection) during installation only. From your application root, point it at a checkout of this repository:
+
+```shell
+/path/to/sail/bin/sail install
+./sail up -d --wait
+./sail laravel route:list
+./sail test
+```
+
+The installer checks `composer.json` for `laravel/framework`, `Cargo.toml` for `laravel-rust`, and `go.mod` for `go.laravel.com`. If multiple manifests in the current directory match, select one with `install --runtime php`, `install --runtime rust`, or `install --runtime go`. This does not scaffold an application or convert its source code.
+
+- **PHP:** Install the project's Composer dependencies, including `laravel/sail`. On first install, Artisan configures the selected services in Compose, `.env`, and PHPUnit as usual. For example, `install --runtime php --php=8.5 --with=pgsql,redis`. Reinstalling does not reapply those settings. `./sail laravel migrate` runs `artisan migrate`, and `./sail test` runs `artisan test`. Existing `vendor/bin/sail` usage is unchanged.
+- **Rust:** `./sail laravel` runs the application via Cargo. Use `./sail cargo …` for the toolchain and `./sail test` for `cargo test`.
+- **Go:** `./sail laravel` runs the application via `go run .`. Use `./sail go …` for the toolchain and `./sail test` for `go test ./...`.
+
+The Rust and Go environments target the official PostgreSQL and npm/Vite starter applications. They run the web server, queue worker, and frontend dev server in Docker; no host PHP, Composer, Rust, or Go is needed. The generated Compose file and `.sail/` assets belong to your project and can be committed with `./sail`. Keep `.env` private.
+
+To avoid a port collision, set `APP_PORT` and `VITE_PORT` in the project `.env` or pass them on startup. For example, `APP_PORT=38081 VITE_PORT=35173 ./sail up -d` serves the app at `http://localhost:38081`. `./sail down` stops the project without deleting database or dependency volumes.
+
 ## Contributing
 
 Thank you for considering contributing to Sail! You can read the contribution guide [here](.github/CONTRIBUTING.md).

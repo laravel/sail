@@ -11,6 +11,64 @@ permissions:
   contents: read
 
 jobs:
+  standalone:
+    runs-on: ubuntu-latest
+    name: ${{ matrix.runtime }} - standalone installer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runtime: rust
+            ref: 53c0ea15446e62fa719844c8b0a7426e72fc8baa # laravel/rust v0.1.3
+          - runtime: go
+            ref: 37f23314e35af2cbd8ee928cb2bb922aaa2207ce # laravel/go v0.1.1
+    env:
+      APP_PORT: 18080
+      VITE_PORT: 15173
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: sail
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: laravel/${{ matrix.runtime }}
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+          path: app
+      - name: Test installation and command forwarding
+        run: |
+          python3 sail/tests/standalone-install.py
+          bash sail/tests/runtime-commands.sh
+      - name: Install and boot
+        working-directory: app
+        run: |
+          ../sail/bin/sail install
+          ./sail up -d --wait --wait-timeout 1200
+      - name: Exercise application and frontend
+        working-directory: app
+        run: |
+          curl --fail --silent "http://localhost:$APP_PORT/up"
+          curl --fail --silent --output /dev/null "http://localhost:$VITE_PORT/@vite/client"
+          test "$(cat public/hot)" = "http://localhost:$VITE_PORT"
+          node ../sail/tests/vite-reload.mjs
+          ./sail laravel route:list
+          ./sail test
+      - name: Reinstall without rewriting project configuration
+        working-directory: app
+        run: |
+          before=$(sha256sum .env compose.yaml .sail/runtime)
+          ../sail/bin/sail install
+          test "$before" = "$(sha256sum .env compose.yaml .sail/runtime)"
+      - name: Show logs on failure
+        if: failure()
+        working-directory: app
+        run: docker compose logs --tail 100
+      - name: Stop containers
+        if: always() && hashFiles('app/compose.yaml') != ''
+        working-directory: app
+        run: docker compose down -v
+
   tests:
     runs-on: ubuntu-latest
 
@@ -57,7 +115,10 @@ jobs:
       - name: Install Sail into App
         run: |
           php artisan sail:install --php=${{ matrix.php }} --no-interaction
+          ../sail/bin/sail install --runtime php
           php artisan sail:publish --no-interaction
+          test -f docker/${{ matrix.php }}/Dockerfile
+          test ! -e docker/standalone
         working-directory: app
 
       - name: Remove Sail
@@ -73,7 +134,9 @@ jobs:
         working-directory: app
 
       - name: Run Tests in Sail Container
-        run: ../sail/bin/sail test
+        run: |
+          ../sail/bin/sail laravel route:list
+          ../sail/bin/sail test
         working-directory: app
 
       - name: Stop Sail Container
