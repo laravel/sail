@@ -11,7 +11,7 @@ if [[ $sail == "$app/"* ]]; then
 fi
 
 go mod edit "-replace=github.com/laravel/sail=$replacement" -require=github.com/laravel/sail@v0.0.0
-go get -tool github.com/laravel/sail/cmd/sail-install
+go get -tool github.com/laravel/sail/cmd/sail-install@v0.0.0
 if ! grep -Fq 'sail.New()' bootstrap/app.go; then
     awk '
         {print}

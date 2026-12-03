@@ -45,11 +45,9 @@ class SailServiceProvider extends ServiceProvider implements DeferrableProvider
     protected function configurePublishing()
     {
         if ($this->app->runningInConsole()) {
-            foreach (glob(__DIR__.'/../runtimes/[0-9]*', GLOB_ONLYDIR) ?: [] as $runtime) {
-                $this->publishes([
-                    $runtime => $this->app->basePath('docker/'.basename($runtime)),
-                ], ['sail', 'sail-docker']);
-            }
+            $this->publishes([
+                __DIR__ . '/../runtimes' => $this->app->basePath('docker'),
+            ], ['sail', 'sail-docker']);
 
             $this->publishes([
                 __DIR__ . '/../bin/sail' => $this->app->basePath('sail'),

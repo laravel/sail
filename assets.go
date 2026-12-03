@@ -14,7 +14,7 @@ import (
 
 // Files is embedded at build time; installation never needs the source checkout.
 //
-//go:embed bin/sail bin/sail-install bin/sail-runtime stubs/*.stub database runtimes/standalone/*
+//go:embed bin/sail bin/sail-install bin/sail-runtime stubs/*.stub database stubs/runtime/*
 var Files embed.FS
 
 // Run invokes install, add, or publish from the current project directory.
@@ -30,7 +30,7 @@ func Run(ctx context.Context, action string, args []string, stdin io.Reader, std
 	}
 	// embed.FS doesn't preserve executable bits on files copied into projects.
 	for _, name := range []string{
-		"bin/sail", "bin/sail-runtime", "runtimes/standalone/start",
+		"bin/sail", "bin/sail-runtime", "stubs/runtime/start",
 		"database/mysql/create-testing-database.sh", "database/mariadb/create-testing-database.sh",
 	} {
 		if err := os.Chmod(filepath.Join(bundle, name), 0o755); err != nil {

@@ -26,7 +26,7 @@ test -r "$1"
 test -x "$bundle/bin/sail"
 test -x "$bundle/database/mysql/create-testing-database.sh"
 test -r "$bundle/stubs/redis.stub"
-test -r "$bundle/runtimes/standalone/Dockerfile"
+test -r "$bundle/stubs/runtime/Dockerfile"
 test ! -e "$bundle/native/bootstrap.py"
 shift
 printf '%s\n' "$@"

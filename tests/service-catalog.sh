@@ -7,9 +7,8 @@ trap 'rm -rf "$work"' EXIT
 export COMPOSE_PROJECT_NAME=catalogtest
 # Mimic a native package extracted into a disposable directory with spaces.
 bundle="$work/asset bundle"
-mkdir -p "$bundle/bin" "$bundle/runtimes"
+mkdir -p "$bundle/bin"
 cp "$root/bin/sail" "$root/bin/sail-runtime" "$bundle/bin/"
-cp -R "$root/runtimes/standalone" "$bundle/runtimes/"
 cp -R "$root/stubs" "$root/database" "$bundle/"
 run() { bash "$bundle/bin/sail-runtime" "$runtime" "$@"; }
 reject() { if "$@"; then printf 'Expected failure: %s\n' "$*" >&2; exit 1; fi; }
@@ -126,7 +125,7 @@ project go legacy
 mkdir .sail
 printf 'go\n' > .sail/runtime
 cp "$bundle/bin/sail" sail; chmod +x sail
-cp "$bundle"/runtimes/standalone/{start,Dockerfile,vite.mjs} .sail/
+cp "$bundle"/stubs/runtime/{start,Dockerfile,vite.mjs} .sail/
 cat > compose.yml <<'YAML'
 x-settings: &settings { image: busybox, labels: { user: retained } }
 services:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # API-only startup must not need a JS runtime, lockfile, hot file or Vite server.
 set -euo pipefail
-start=$(cd "$(dirname "$0")/../runtimes/standalone" && pwd)/start
+start=$(cd "$(dirname "$0")/../stubs/runtime" && pwd)/start
 project=$(mktemp -d)
 trap 'rm -rf "$project"' EXIT
 cd "$project"

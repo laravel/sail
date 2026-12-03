@@ -28,7 +28,7 @@ const ASSETS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs")
     about = "Manage Sail in a Laravel for Rust application (default command: install)"
 )]
 struct Cli {
-    /// Do not prompt for input.
+    /// Do not prompt; install and add default to pgsql when services are omitted.
     #[arg(long, short = 'n', global = true)]
     no_interaction: bool,
     #[command(subcommand)]
@@ -49,7 +49,7 @@ enum Action {
 struct Install {
     #[command(flatten)]
     runtime: Runtime,
-    /// Comma-separated services to install.
+    /// Comma-separated services to install, or none. Omit to choose interactively (pgsql without a terminal).
     #[arg(long, value_name = "SERVICES")]
     with: Option<String>,
     /// Rust toolchain version to use in the container.
@@ -71,10 +71,10 @@ struct Runtime {
 struct Add {
     #[command(flatten)]
     runtime: Runtime,
-    /// Comma-separated services to add.
+    /// Comma-separated services to add, or none.
     #[arg(long, value_name = "SERVICES")]
     with: Option<String>,
-    /// Services to add; separate names with commas or spaces.
+    /// Services to add, separated by commas or spaces. Omit to choose interactively (pgsql without a terminal).
     #[arg(value_name = "SERVICES")]
     services: Vec<String>,
 }
@@ -152,8 +152,7 @@ fn stage_bundle() -> io::Result<tempfile::TempDir> {
         let path = bundle.path().join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(&path, bytes)?;
-        if name.starts_with("bin/") || name.ends_with(".sh") || name == "runtimes/standalone/start"
-        {
+        if name.starts_with("bin/") || name.ends_with(".sh") || name == "stubs/runtime/start" {
             fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         }
     }

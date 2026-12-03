@@ -23,10 +23,12 @@ func run(args []string) int {
 			fmt.Fprintln(os.Stdout, `Usage: sail-install [install|add|publish] [options]
 
   install [--with SERVICES] [--go VERSION] [--devcontainer]   Install Sail (default)
-  add SERVICES                                                Add services, separated by commas
+  add [SERVICES]                                              Add services to an existing installation
   publish                                                     Publish Sail's Docker files
 
-Use --no-interaction for unattended installation.`)
+Pass comma-separated service names, or none for no services. Omit SERVICES
+to choose from the catalog. With --no-interaction (-n) or without a terminal,
+install and add default to pgsql.`)
 			return 0
 		}
 	}

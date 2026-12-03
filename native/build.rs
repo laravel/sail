@@ -8,7 +8,6 @@ fn main() -> io::Result<()> {
         "bin/sail-runtime",
         "stubs",
         "database",
-        "runtimes/standalone",
     ] {
         println!("cargo:rerun-if-changed={path}");
         collect(Path::new(path), &mut assets)?;
@@ -27,7 +26,7 @@ fn collect(path: &Path, assets: &mut String) -> io::Result<()> {
         for entry in entries {
             collect(&entry.path(), assets)?;
         }
-    } else if !path.starts_with("stubs") || path.extension().is_some_and(|ext| ext == "stub") {
+    } else {
         let name = path
             .to_str()
             .expect("non-UTF-8 asset path")

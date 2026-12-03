@@ -55,11 +55,27 @@ class InstallerTest(unittest.TestCase):
     def install(self, *args, **kwargs):
         return self.run_sail("install", *args, **kwargs)
 
+    def terminal(self, *args, keys=b"", error=None, executable=SAIL):
+        master, slave = os.openpty()
+        with os.fdopen(master, "r+b", buffering=0) as tty, os.fdopen(slave, "r+b", buffering=0) as child:
+            tty.write(keys)
+            result = subprocess.run([executable, *args], cwd=self.project, env=self.env,
+                                    stdin=child, stdout=child, stderr=child, timeout=10)
+            os.set_blocking(master, False)
+            output = (tty.read() or b"").decode()
+        if error is None:
+            self.assertEqual(result.returncode, 0, output)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, output)
+        self.assertFalse((self.project / "unexpected-tool").exists())
+        return output
+
     def assert_compiled(self, runtime, services=("pgsql",)):
         self.assertEqual((self.project / ".sail/runtime").read_text(), runtime + "\n")
         self.assertEqual((self.project / "sail").read_bytes(), SAIL.read_bytes())
         self.assertTrue(os.access(self.project / "sail", os.X_OK))
-        assets = SAIL.parents[1] / "runtimes" / "standalone"
+        assets = SAIL.parents[1] / "stubs" / "runtime"
         template = (assets / "compose.yaml").read_text()
         self.assertIn("__SAIL_RUNTIME__", template)
         self.assertEqual((self.project / "compose.yaml").read_text(),
@@ -87,6 +103,50 @@ class InstallerTest(unittest.TestCase):
                                               'framework = { package = "laravel-rust", version = "0.1" }'))
         self.install()
         self.assert_compiled("rust")
+
+    def test_interactive_service_catalog_retry_and_default(self):
+        self.write("Cargo.toml", RUST)
+        output = self.terminal("install", keys=b"compose\nredis, mailpit\n")
+        catalog = next(line for line in output.splitlines() if line.startswith("Available services:"))
+        stubs = SAIL.parents[1] / "stubs"
+        self.assertEqual(set(catalog.split(":")[1].split()),
+                         {stub.stem for stub in stubs.glob("*.stub")} - {"compose", "devcontainer"})
+        self.assertIn("Unknown Sail service: compose", output)
+        self.assertEqual((self.project / ".sail/catalog").read_text().splitlines()[1], "redis,mailpit")
+        self.assertIn("Available services:", self.terminal("add", keys=b"\n"))
+        self.assert_compiled("rust", ("redis", "mailpit", "pgsql"))
+
+    def test_interactive_none_and_piped_add(self):
+        self.write("go.mod", GO)
+        self.assertIn("Available services:", self.terminal("install", keys=b"none\n", executable=INSTALLER))
+        self.assert_compiled("go", ())
+        self.assertIn("Available services:", self.terminal("add", keys=b"none\n"))
+        self.assert_compiled("go", ())
+        result = subprocess.run([SAIL, "add"], cwd=self.project, env=self.env, input="redis\n",
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Available services:", result.stderr)
+        self.assertEqual((self.project / ".sail/catalog").read_text().splitlines()[1], "pgsql")
+
+    def test_explicit_services_repeat_install_unattended_add_and_publish_never_prompt(self):
+        self.write("go.mod", GO)
+        for args in (("install", "--with=none"), ("install",), ("add", "redis"),
+                     ("add", "--no-interaction"), ("publish",)):
+            with self.subTest(args=args):
+                self.assertNotIn("Available services:", self.terminal(*args))
+        self.assert_compiled("go", ("redis", "pgsql"))
+
+    def test_end_of_input_cancels_without_changes_and_allows_retry(self):
+        self.write("Cargo.toml", RUST)
+        self.terminal("install", keys=b"\x04", error="Service selection cancelled")
+        self.assertEqual([path.name for path in self.project.iterdir()], ["Cargo.toml"])
+        self.terminal("install", keys=b"\n")
+        self.assert_compiled("rust")
+        state = self.project / ".sail/catalog"
+        before = state.read_bytes()
+        self.terminal("add", keys=b"redis,missing\n\x04", error="Service selection cancelled")
+        self.assertEqual(state.read_bytes(), before)
+        self.assertFalse((self.project / ".sail-runtime.lock").exists())
 
     def test_checkout_compiled_install_add_and_publish_use_shared_service_generator(self):
         for runtime, manifest, content, version in (

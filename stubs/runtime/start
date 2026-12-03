@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-frontend=false
-if [[ -f package.json ]]; then
+has_frontend() {
+    [[ -f package.json ]] || return 1
+    local config
     for config in vite.config.{ts,mts,cts,js,mjs,cjs}; do
-        if [[ -f "$config" ]]; then
-            frontend=true
-            break
-        fi
+        [[ ! -f "$config" ]] || return 0
     done
+    return 1
+}
+
+if [[ ${1:-} == has-frontend ]]; then
+    has_frontend
+    exit
 fi
 
 if [[ ${1:-} == healthcheck ]]; then
     curl -fsS -o /dev/null "http://127.0.0.1:${SERVER_PORT:-8000}/up"
-    if "$frontend"; then
+    if has_frontend; then
         curl -fsS -o /dev/null http://127.0.0.1:5173/@vite/client
     fi
     exit 0
@@ -43,7 +47,7 @@ if [[ -n ${DATABASE_URL:-} ]]; then
     "${cli[@]}" migrate
 fi
 
-if ! "$frontend"; then
+if ! has_frontend; then
     # A previous Vite container may have been killed before its exit trap ran.
     rm -f public/hot
     exec "${cli[@]}"

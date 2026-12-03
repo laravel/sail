@@ -30,7 +30,9 @@ while (($#)); do
             echo 'Run from the application root. The default command is install.'
             echo 'Select services with install --with=SERVICES or add SERVICES (comma-separated).'
             echo 'PHP install also accepts --php=VERSION, --devcontainer and --no-interaction.'
-            echo 'Rust and Go install accept --rust=VERSION or --go=VERSION, --devcontainer and --no-interaction.'
+            echo 'Rust and Go install accept --rust=VERSION or --go=VERSION and --devcontainer.'
+            echo 'For Rust and Go, omit SERVICES to choose from the catalog, or use none for no services.'
+            echo 'Rust and Go install and add default to pgsql with --no-interaction (-n) or without a terminal.'
             exit 0 ;;
         *) args+=("$1") ;;
     esac
