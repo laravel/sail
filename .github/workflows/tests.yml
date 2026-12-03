@@ -40,10 +40,33 @@ jobs:
         run: |
           python3 sail/tests/standalone-install.py
           bash sail/tests/runtime-commands.sh
-      - name: Install and boot
+      - name: Install Sail using Cargo
+        if: matrix.runtime == 'rust'
         working-directory: app
         run: |
-          ../sail/bin/sail install
+          cargo install --locked --path ../sail --root "$RUNNER_TEMP/sail-tools"
+          "$RUNNER_TEMP/sail-tools/bin/sail-install"
+          ./sail cargo fetch
+          ./sail cargo add anyhow
+          ./sail cargo update -p anyhow
+          ./sail cargo remove anyhow
+      - name: Install Sail as a Go tool
+        if: matrix.runtime == 'go'
+        working-directory: app
+        run: |
+          go mod edit -replace=github.com/laravel/sail=../sail
+          go get -tool github.com/laravel/sail/cmd/sail-install
+          go tool sail-install
+          # The local checkout replacement is only for building this PR's tool.
+          git restore go.mod go.sum
+          ./sail go mod download
+          ./sail go get rsc.io/quote@v1.5.1
+          ./sail go get rsc.io/quote@v1.5.2
+          ./sail go mod tidy
+      - name: Boot the application
+        working-directory: app
+        run: |
+          test -z "$(docker compose ps -aq)" # Package managers didn't start the application or database.
           ./sail up -d --wait --wait-timeout 1200
       - name: Exercise application and frontend
         working-directory: app

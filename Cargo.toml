@@ -1,0 +1,12 @@
+[package]
+name = "laravel-sail"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Install Laravel Sail's Docker development environment into an existing application"
+repository = "https://github.com/laravel/sail"
+include = ["/native/bootstrap.py", "/native/main.rs", "/bin/sail", "/bin/sail-install", "/runtimes/standalone/*", "/LICENSE.md", "/README.md"]
+
+[[bin]]
+name = "sail-install"
+path = "native/main.rs"

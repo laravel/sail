@@ -57,9 +57,13 @@ function display_help {
         echo "  sail laravel COMMAND [args]    Run an application command"
         echo "  sail test [args]               Run the application tests"
         if [ "$runtime" = rust ]; then
-            echo "  sail cargo [args]              Run Cargo"
+            echo "  sail cargo fetch               Download project dependencies"
+            echo "  sail cargo add CRATE           Add a dependency to Cargo.toml"
+            echo "  sail cargo update              Update Cargo.lock"
         else
-            echo "  sail go [args]                 Run Go"
+            echo "  sail go mod download           Download project dependencies"
+            echo "  sail go get MODULE@VERSION     Add or update a module"
+            echo "  sail go mod tidy               Reconcile go.mod and go.sum with imports"
         fi
         echo "  sail npm [args]                Run npm"
         echo "Other commands and flags are passed to Docker Compose."
@@ -272,6 +276,26 @@ if [ -n "$SAIL_FILES" ]; then
     done
 fi
 
+# Like Composer, the native package managers should be usable to repair a
+# manifest before the application can boot. A one-off needs no DB or ports.
+case "$runtime:$1" in
+    rust:cargo|go:go)
+        if [ -n "$SAIL_SKIP_CHECKS" ]; then
+            package_cmd=(exec)
+        else
+            running=$("${COMPOSE_CMD[@]}" ps --status running -q "$APP_SERVICE") || exit "$?"
+            if [ -n "$running" ]; then
+                package_cmd=(exec)
+            else
+                package_cmd=(run --rm --no-deps)
+            fi
+        fi
+        package_cmd+=(-u "$APP_USER")
+        [ -t 0 ] || package_cmd+=(-T)
+        exec "${COMPOSE_CMD[@]}" "${package_cmd[@]}" "$APP_SERVICE" "$@"
+        ;;
+esac
+
 EXEC="yes"
 
 if [ -z "$SAIL_SKIP_CHECKS" ]; then
@@ -303,7 +327,7 @@ if [ "$runtime" != php ]; then
         go:laravel)   shift; set -- go run . "$@" ;;
         rust:test)    shift; set -- env CARGO_BUILD_JOBS=1 cargo test --locked "$@" ;;
         go:test)      shift; set -- go test ./... "$@" ;;
-        rust:cargo|go:go|*:npm|*:node|*:npx) ;;
+        *:npm|*:node|*:npx) ;;
         *:shell|*:bash) shift; set -- bash "$@" ;;
         *:run) shift ;;
         *) exec "${COMPOSE_CMD[@]}" "$@" ;;

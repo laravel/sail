@@ -10,11 +10,17 @@ mkdir .sail
 # Expose argument boundaries (including spaces) without needing a Docker daemon.
 cat > docker <<'MOCK'
 #!/usr/bin/env bash
+if [[ "$1:$2" = compose:ps ]]; then
+    [[ "$*" = 'compose ps --status running -q laravel.test' ]] || exit 2
+    printf '%s' "$running_service"
+    exit "$ps_status"
+fi
 printf '<%s>\n' "$@"
 MOCK
 chmod +x docker
 invoke() {
-    env -i PATH="$PATH" HOME="$work" SAIL_DOCKER_BINARY="$work/docker" SAIL_SKIP_CHECKS=1 "$sail" "$@"
+    env -i PATH="$PATH" HOME="$work" SAIL_DOCKER_BINARY="$work/docker" \
+        SAIL_SKIP_CHECKS="${skip_checks-1}" running_service="${running_service-}" ps_status="${ps_status-0}" "$sail" "$@"
 }
 
 check() {
@@ -63,6 +69,16 @@ for runtime in rust go; do
     check npm run build
     expected_args=(compose up -d)
     check up -d
+
+    if [[ "$runtime" = rust ]]; then deps=(cargo add serde --features derive); else deps=(go get example.org/mod@v1.0.0); fi
+    expected_args=(compose run --rm --no-deps -u sail -T laravel.test "${deps[@]}")
+    skip_checks='' running_service='' check "${deps[@]}"
+    expected_args=("${app[@]}" "${deps[@]}")
+    skip_checks='' running_service=container-id check "${deps[@]}"
+    if skip_checks='' ps_status=3 invoke "${deps[@]}" >/dev/null; then
+        echo 'A Compose status failure should not start a package manager.' >&2
+        exit 1
+    fi
 done
 
 printf 'unknown\n' > .sail/runtime

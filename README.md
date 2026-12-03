@@ -39,6 +39,46 @@ The Rust and Go environments target the official PostgreSQL and npm/Vite starter
 
 To avoid a port collision, set `APP_PORT` and `VITE_PORT` in the project `.env` or pass them on startup. For example, `APP_PORT=38081 VITE_PORT=35173 ./sail up -d` serves the app at `http://localhost:38081`. `./sail down` stops the project without deleting database or dependency volumes.
 
+### Install without a Sail checkout
+
+The Cargo and Go tools embed the same installer and Docker templates as `bin/sail install`. Run them from your application's root; use `--runtime rust` or `--runtime go` to override detection. Python 3 is still needed for installation. No crates.io release is required.
+
+**Rust:** Install the CLI with Cargo, not `cargo add` (Sail is a development tool, not an application library). Set `SAIL_REPO` to the Git URL and `SAIL_REV` to a commit containing the native installer:
+
+```shell
+cargo install --locked --git "$SAIL_REPO" --rev "$SAIL_REV" laravel-sail
+sail-install
+```
+
+**Go:** Add Sail as a project tool, the equivalent of a Composer development dependency. Set `SAIL_REV` to a commit or version **containing this feature** in `github.com/laravel/sail`:
+
+```shell
+go get -tool "github.com/laravel/sail/cmd/sail-install@$SAIL_REV"
+go tool sail-install
+```
+
+Commit `go.mod` and `go.sum` to pin the tool for the team. To install globally instead, use `go install "github.com/laravel/sail/cmd/sail-install@$SAIL_REV"` and run `sail-install`. To try an unmerged fork, use a Go module `replace` pointing the canonical module at the fork's revision.
+
+### Manage application dependencies
+
+PHP uses `./sail composer install`, `./sail composer require vendor/package`, and `./sail composer update`. Rust and Go expose their native package managers directly, including **before** `./sail up`: Sail runs a temporary container without starting the database or publishing ports. With the app running, it uses the existing container.
+
+```shell
+# Rust: fetch locked dependencies, add a crate, update one crate, remove it
+./sail cargo fetch --locked
+./sail cargo add serde --features derive
+./sail cargo update -p serde
+./sail cargo remove serde
+
+# Go: download modules, add or upgrade a package, prune unused dependencies
+./sail go mod download
+./sail go get github.com/google/uuid@v1.6.0
+./sail go get -u github.com/google/uuid
+./sail go mod tidy
+```
+
+On a Rust checkout without `Cargo.lock`, run `./sail cargo fetch` once to generate it. Go's `mod tidy` follows your source imports: add the import before tidying to retain a dependency, or remove it first to drop the dependency. Manifest and lockfile changes are written to the project on the host.
+
 ## Contributing
 
 Thank you for considering contributing to Sail! You can read the contribution guide [here](.github/CONTRIBUTING.md).
