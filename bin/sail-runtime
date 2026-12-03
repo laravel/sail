@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+# Shared entry point for the Rust and Go packages. Only customized or legacy
+# Compose models need Docker's YAML parser. Never source project files.
+set -eo pipefail
+export LC_ALL=C
+bundle=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+assets=$bundle/runtimes/standalone
+runtime=${1:-}
+action=${2:-}
+die() { printf 'sail: %s\n' "$*" >&2; exit 1; }
+exists() { [[ -e "$1" || -L "$1" ]]; }
+regular() { [[ -f "$1" && ! -L "$1" ]]; }
+check_version() { [[ $1 =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; }
+case "$runtime:$action" in
+    rust:install|rust:add|rust:publish|go:install|go:add|go:publish) shift 2 ;;
+    *) die 'Usage: sail-runtime rust|go install|add|publish [options]' ;;
+esac
+
+requested='' version_arg='' devcontainer=false
+while (($#)); do
+    case "$1" in
+        --runtime|--with|--go|--rust)
+            [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "Missing value for $1."
+            option=$1 value=$2; shift ;;
+        --*=*) option=${1%%=*} value=${1#*=}; [[ -n "$value" ]] || die "Missing value for $option." ;;
+        -n|--no-interaction) shift; continue ;;
+        --devcontainer) [[ $action == install ]] || die "$1 is an install option."
+            devcontainer=true; shift; continue ;;
+        -*) die "Unknown option: $1" ;;
+        *) [[ $action == add ]] || die "Unexpected argument: $1"
+            requested=${requested:+$requested,}$1; shift; continue ;;
+    esac
+    case "$option" in
+        --runtime) [[ $value == "$runtime" ]] || die "This is the $runtime runtime, not $value." ;;
+        --with) [[ $action != publish && -z $requested ]] || die 'Unexpected service list.'
+            requested=$value ;;
+        --"$runtime") [[ $action == install ]] && check_version "$value" || die "Expected --$runtime=MAJOR.MINOR[.PATCH] on install."
+            version_arg=$value ;;
+        *) die "Unsupported option for $runtime: $option" ;;
+    esac
+    shift
+done
+[[ $action != add || -n $requested ]] || die 'Usage: sail add redis,mailpit'
+valid_services() {
+    [[ $1 == none ]] && return 0
+    local entry entries
+    [[ -n $1 && $1 != ,* && $1 != *, && $1 != *,,* ]] || die 'Expected a comma-separated service list, or none.'
+    local IFS=,
+    read -ra entries <<< "$1"
+    for entry in "${entries[@]}"; do
+        [[ $entry =~ ^[a-z][a-z0-9-]*$ && $entry != compose && $entry != devcontainer && -f "$bundle/stubs/$entry.stub" ]] ||
+            die "Unknown Sail service: $entry"
+    done
+}
+[[ -z $requested ]] || valid_services "$requested"
+
+manifest_version() {
+    if [[ $runtime == go ]]; then
+        awk '$1 == "go" {g=$2} $1 == "toolchain" && $2 ~ /^go[0-9]/ {t=substr($2,3)}
+            END {print (t ? t : g)}' go.mod
+    else
+        awk '/^[[:space:]]*\[/ {section=$0; sub(/[[:space:]]*#.*/, "", section); gsub(/[[:space:]]/, "", section)}
+            /^[[:space:]]*rust-version[[:space:]]*=/ {
+                v=$0; sub(/^[^=]*=[[:space:]]*["\047]/, "", v); sub(/["\047].*/, "", v)
+                if (section == "[package]") p=v; if (section == "[workspace.package]") w=v
+            } END {print (p ? p : w)}' Cargo.toml
+    fi
+}
+
+# Preflight everything, then commit staged files on this filesystem.
+# The exit trap restores only files this invocation touched, in reverse order.
+lock=.sail-runtime.lock
+mkdir "$lock" 2>/dev/null || die "Another installer is using $lock."
+stage=$lock
+files=() committed=() dirs=()
+interrupted=0
+finish() {
+    local rc=$? i f
+    trap - EXIT INT TERM HUP
+    if ((rc)); then
+        for ((i=${#committed[@]}-1; i>=0; i--)); do
+            f=${committed[i]}
+            if [[ -f "$stage/old/$f" ]]; then mv -f "$stage/old/$f" "$f"; else rm -f "$f"; fi
+        done
+        for ((i=${#dirs[@]}-1; i>=0; i--)); do rmdir "${dirs[i]}" 2>/dev/null || :; done
+    fi
+    rm -rf "$stage"
+    exit "$rc"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+mkdir "$stage/new" "$stage/old"
+queue() {
+    local file=$1
+    mkdir -p "$stage/new/$(dirname "$file")"
+    files+=("$file")
+}
+parents() {
+    local dir=${1%/*}
+    [[ "$dir" != "$1" && $dir != . ]] || return 0
+    parents "$dir"
+    if exists "$dir"; then
+        [[ -d "$dir" && ! -L "$dir" ]] || die "Refusing non-directory or symlink: $dir"
+    fi
+}
+make_dirs() {
+    local dir=${1%/*}
+    [[ "$dir" != "$1" ]] || return 0
+    make_dirs "$dir"
+    if ! exists "$dir"; then dirs+=("$dir"); mkdir "$dir"; fi
+}
+copy_new() {
+    regular "$1" || die "Missing or non-regular asset: $1"
+    queue "$2"; cp "$1" "$stage/new/$2"
+}
+sum() { cksum < "$1"; }
+state=.sail/catalog
+managed_app=.sail/app.yaml
+managed_services=.sail/services.yaml
+compose='' override='' legacy=false installed=false published=false services=none version='' base_services=''
+for name in compose.yaml compose.yml docker-compose.yaml docker-compose.yml; do
+    if exists "$name"; then
+        regular "$name" || die "Refusing non-regular Compose path: $name."
+        [[ -z $compose ]] || die 'Multiple Compose files found.'
+        compose=$name
+    fi
+done
+if exists .sail; then
+    [[ -d .sail && ! -L .sail ]] && regular .sail/runtime && [[ -n $compose ]] && regular sail && [[ -x sail ]] \
+        || die 'Conflicting or incomplete .sail installation; nothing was changed.'
+    cmp -s .sail/runtime <(printf '%s\n' "$runtime") || die "This project is not configured for $runtime."
+    for name in Dockerfile start vite.mjs; do regular ".sail/$name" || die "Missing or non-regular .sail/$name."; done
+    installed=true
+    if exists "$state"; then
+        regular "$state" || die "Refusing non-regular $state."
+        {
+            read -r schema && read -r services && read -r version && read -r published && read -r legacy &&
+                read -r app_sum && read -r services_sum && read -r override_sum
+        } < "$state" || die "Incomplete $state."
+        [[ $schema == sail-catalog-v1 && $published =~ ^(true|false)$ && $legacy =~ ^(true|false)$ ]] \
+            && check_version "$version" || die "Unrecognized $state."
+        valid_services "$services"
+        regular "$managed_app" && regular "$managed_services" || die "Incomplete .sail installation (missing Compose fragments)."
+        if [[ $published == true ]]; then
+            for name in Dockerfile start vite.mjs; do
+                regular "docker/$runtime/$name" || die "Incomplete published runtime: docker/$runtime/$name"
+            done
+        fi
+    else
+        # The previous standalone installer generated a monolithic PostgreSQL
+        # Compose file. Keep its credentials, volume, custom YAML and launcher.
+        legacy=true
+    fi
+elif [[ $action != install ]]; then
+    die 'Run sail install in this application first.'
+else
+    if [[ -n $compose ]] || exists sail; then die "Refusing to overwrite existing ${compose:-./sail}."; fi
+    for name in compose.override.{yaml,yml} docker-compose.override.{yaml,yml}; do
+        ! exists "$name" || die "Refusing to adopt existing $name."
+    done
+    compose=compose.yaml
+fi
+
+if [[ $installed == true && $action == install ]]; then
+    # Install is intentionally idempotent, including on an edited legacy file.
+    # Extra services belong to `add`; publishing is always explicit.
+    printf 'Sail is already configured for %s. Use sail add to add services.\n' "$runtime"
+    exit 0
+fi
+if [[ -z $version ]]; then
+    if [[ $runtime == go ]]; then manifest=go.mod; default_version=1.27
+    else manifest=Cargo.toml; default_version=1.99; fi
+    regular "$manifest" || die "Run this command from the application root ($manifest not found)."
+    version=${version_arg:-$(manifest_version)}
+    [[ -n $version ]] || version=$default_version
+    check_version "$version" || die "Unsupported version '$version' in $manifest; pass --$runtime=MAJOR.MINOR[.PATCH]."
+fi
+
+local_services=.sail/services.local.yaml
+empty_overrides() { printf '# Your Compose overrides for Sail service containers.\nservices: {}\n'; }
+check_model=false
+if [[ $legacy == true ]]; then
+    override=${compose%.*}.override.${compose##*.}
+    for name in compose.override.{yaml,yml} docker-compose.override.{yaml,yml}; do
+        if exists "$name" && [[ $name != "$override" || ! -f $state ]]; then
+            die "Cannot add a managed legacy override beside existing $name; file preserved."
+        fi
+    done
+    # Compose understands anchors, includes, profiles and flow mappings. Do not
+    # try to infer from text which service names the legacy project already owns.
+    base_services=$(docker compose -f "$compose" --profile '*' config --services) || die 'Cannot read legacy services with docker compose config.'
+    [[ $'\n'$base_services$'\n' == *$'\nlaravel.test\n'* ]] || die 'Cannot identify the legacy laravel.test service.'
+    check_model=true
+elif $installed; then
+    # Foreign services and overrides may use any valid YAML. Only Compose can
+    # tell us whether `add redis` would conflict with a user's existing Redis.
+    if ! cmp -s "$compose" <(sed "s/__SAIL_RUNTIME__/$runtime/g" "$assets/compose.yaml"); then check_model=true; fi
+    if ! cmp -s "$local_services" <(empty_overrides); then check_model=true; fi
+    for name in compose.override.{yaml,yml} docker-compose.override.{yaml,yml}; do
+        if exists "$name"; then check_model=true; fi
+    done
+    if $check_model; then
+        base_services=$(docker compose --profile '*' config --services) || die 'Cannot read customized services with docker compose config.'
+        [[ $'\n'$base_services$'\n' == *$'\nlaravel.test\n'* ]] || die 'Cannot identify the laravel.test service in the customized project.'
+    fi
+fi
+
+old_services=$services
+if [[ $action == install ]]; then requested=${requested:-pgsql}; fi
+if [[ -n $requested && $requested != none ]]; then
+    IFS=, read -ra entries <<< "$requested"
+    for name in "${entries[@]}"; do
+        if [[ ,$services, == *",$name,"* || $'\n'$base_services$'\n' == *$'\n'"$name"$'\n'* ]]; then continue; fi
+        if [[ $services == none ]]; then services=$name; else services+=,$name; fi
+    done
+fi
+if [[ $action == add && $old_services == "$services" || $action == publish && $published == true ]]; then
+    printf 'Sail is already configured; nothing to change.\n'; exit 0
+fi
+asset_dir=.sail
+if [[ $action == publish || $published == true ]]; then asset_dir=docker/$runtime; fi
+if [[ $action == publish ]]; then
+    for name in Dockerfile start vite.mjs; do
+        source_asset=.sail/$name
+        if $legacy; then
+            # Upgrade only untouched files from the original standalone
+            # release. Never replace custom startup commands or Dockerfiles.
+            case "$name:$(sum "$source_asset")" in
+                'start:1786431810 967'|'Dockerfile:2489657164 1057') source_asset=$assets/$name ;;
+            esac
+        fi
+        copy_new "$source_asset" "$asset_dir/$name"
+    done
+    published=true
+fi
+if [[ $installed == false ]]; then
+    copy_new "$bundle/bin/sail" sail; chmod +x "$stage/new/sail"
+    for name in Dockerfile start vite.mjs; do copy_new "$assets/$name" ".sail/$name"; done
+    queue .sail/runtime; printf '%s\n' "$runtime" > "$stage/new/.sail/runtime"
+    queue "$compose"; sed "s/__SAIL_RUNTIME__/$runtime/g" "$assets/compose.yaml" > "$stage/new/$compose"
+    queue "$local_services"; empty_overrides > "$stage/new/$local_services"
+    if $devcontainer; then
+        queue .devcontainer/devcontainer.json
+        cat > "$stage/new/.devcontainer/devcontainer.json" <<'JSON'
+{
+    "name": "Laravel Sail",
+    "dockerComposeFile": "../compose.yaml",
+    "service": "laravel.test",
+    "workspaceFolder": "/app",
+    "remoteUser": "sail"
+}
+JSON
+    fi
+fi
+
+# These substitutions apply exclusively to the bundled upstream stubs. The
+# app's DB_USERNAME/DB_PASSWORD often describe another host. Sidecars have
+# their own local credentials and port settings and bind only to loopback.
+render_service() {
+    local service=$1
+    local user=sail password=password sql_port=3306
+    case "$service" in pgsql) user=postgres; password=local; sql_port=5432 ;; mariadb) sql_port=3307 ;; esac
+    local prefix
+    prefix=$(printf %s "$service" | tr '[:lower:]' '[:upper:]')
+    sed -e "s|\\./vendor/laravel/sail/database/|./$asset_dir/database/|g" \
+        -e "s/\\\${DB_USERNAME}/$user/g" -e 's/${DB_DATABASE}/laravel/g' \
+        -e "s/\\\${DB_PASSWORD\\(:-secret\\)\\{0,1\\}}/\${SAIL_${prefix}_PASSWORD:-$password}/g" \
+        -e "s/\\\${FORWARD_DB_PORT:-[0-9]*}/\${FORWARD_${prefix}_PORT:-$sql_port}/g" \
+        -e 's/"pg_isready", "-q"/"pg_isready", "-h", "127.0.0.1", "-q"/' \
+        -e 's/FORWARD_VALKEY_PORT:-6379/FORWARD_VALKEY_PORT:-6380/g' \
+        -e 's/${PUSHER_APP_ID}/${PUSHER_APP_ID:-app-id}/g' -e 's/${PUSHER_APP_KEY}/${PUSHER_APP_KEY:-app-key}/g' \
+        -e 's/${PUSHER_APP_SECRET}/${PUSHER_APP_SECRET:-app-secret}/g' \
+        -e 's/${RABBITMQ_USER}/${RABBITMQ_USER:-sail}/g' -e 's/${RABBITMQ_PASSWORD}/${RABBITMQ_PASSWORD:-password}/g' \
+        -e 's/${RABBITMQ_VHOST}/${RABBITMQ_VHOST:-\/}/g' -e 's/${RABBITMQ_QUEUE}/${RABBITMQ_QUEUE:-default}/g' \
+        -e "/^    ports:/,/^    [^ ]/s/- '\\\${/- '127.0.0.1:\${/" \
+        -e 's/^/    /' "$bundle/stubs/$service.stub"
+}
+
+setup_sql() {
+    local service=$1 file prefix
+    case "$service" in
+        pgsql) file=database/pgsql/create-testing-database.sql ;;
+        mysql|mariadb) file=database/$service/create-testing-database.sh ;;
+        *) return 0 ;;
+    esac
+    if [[ $action == publish ]]; then
+        copy_new ".sail/$file" "$asset_dir/$file"
+    elif [[ ,$old_services, != *",$service,"* ]]; then
+        queue "$asset_dir/$file"
+        # Rust uses <db>_<slot>; Go uses <db>_test_<slot>. Match only
+        # literal underscores in MySQL's database-level GRANT patterns.
+        if [[ $runtime == rust ]]; then prefix='laravel\\_%'; else prefix='laravel\\_test\\_%'; fi
+        sed -e 's/CREATE DATABASE IF NOT EXISTS testing/CREATE DATABASE IF NOT EXISTS laravel_test/' \
+            -e "s/testing%/$prefix/g" -e "s/'CREATE DATABASE testing'/'CREATE DATABASE laravel_test'/" \
+            -e "s/datname = 'testing'/datname = 'laravel_test'/" \
+            "$bundle/$file" > "$stage/new/$asset_dir/$file"
+    else
+        regular "$asset_dir/$file" || die "Missing or non-regular SQL initialization file: $asset_dir/$file"
+    fi
+    if [[ -f "$stage/new/$asset_dir/$file" && $file == *.sh ]]; then chmod +x "$stage/new/$asset_dir/$file"; fi
+}
+
+queue "$managed_services"
+sidecars=$stage/new/$managed_services
+printf '# Generated by Sail from its service catalog.\n' > "$sidecars"
+db='' redis='' volumes=''
+if [[ $services == none ]]; then
+    printf 'services: {}\n' >> "$sidecars"
+else
+    printf 'services:\n' >> "$sidecars"
+    IFS=, read -ra entries <<< "$services"
+    for name in "${entries[@]}"; do
+        render_service "$name" >> "$sidecars"
+        setup_sql "$name"
+        case "$name" in pgsql|mysql|mariadb) db=${db:-$name} ;; redis|valkey) redis=${redis:-$name} ;; esac
+    done
+    # Derive named volumes from the (known) upstream templates, including
+    # MongoDB's second config volume. No parsing of user YAML is involved.
+    volumes=$(sed -n "s/^ *- '\\(sail-[a-z0-9-]*\\):.*$/\\1/p" "$sidecars" | sort -u)
+fi
+printf 'networks:\n    sail:\n        driver: bridge\n' >> "$sidecars"
+if [[ -n $volumes ]]; then
+    printf 'volumes:\n' >> "$sidecars"
+    while IFS= read -r name; do printf '    %s: {}\n' "$name" >> "$sidecars"; done <<< "$volumes"
+fi
+
+app_fields() {
+    local context=$1 health=${2:-start} arg
+    if [[ $runtime == rust ]]; then arg=RUST_VERSION; else arg=GO_VERSION; fi
+    cat <<YAML
+        build:
+            context: $context
+            args:
+                SAIL_RUNTIME: $runtime
+                $arg: "$version"
+                SAIL_UID: \${SAIL_UID:-1000}
+                SAIL_GID: \${SAIL_GID:-1000}
+        command: ["bash", "$asset_dir/start"]
+        healthcheck:
+YAML
+    if [[ $health == start ]]; then
+        printf '            test: ["CMD", "bash", "%s/start", "healthcheck"]\n' "$asset_dir"
+    else
+        printf '            test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8000/up"]\n'
+    fi
+    cat <<'YAML'
+            interval: 5s
+            timeout: 5s
+            start_period: 15m
+YAML
+}
+app_dependencies() {
+    local service condition
+    [[ $services != none ]] || return 0
+    printf '        depends_on:\n'
+    for service in "${entries[@]}"; do
+        condition=service_started
+        if grep -q '^    healthcheck:' "$bundle/stubs/$service.stub"; then condition=service_healthy; fi
+        printf '            %s:\n                condition: %s\n' "$service" "$condition"
+    done
+}
+app_env() {
+    local url driver
+    [[ $legacy == false ]] || return 0
+    if [[ -z $db && ,$services, == *,mongodb,* ]]; then
+        printf 'Sail: MongoDB is available as a sidecar, not as the application SQL driver; no DATABASE_URL injected.\n' >&2
+    fi
+    [[ -n $db || -n $redis ]] || return 0
+    printf '        environment:\n'
+    if [[ -n $db ]]; then
+        case "$db" in
+            pgsql) driver=postgres; url='postgres://postgres:${SAIL_PGSQL_PASSWORD:-local}@pgsql:5432/laravel' ;;
+            mysql) driver=mysql; url='mysql://sail:${SAIL_MYSQL_PASSWORD:-password}@mysql:3306/laravel' ;;
+            mariadb) driver=mysql; url='mariadb://sail:${SAIL_MARIADB_PASSWORD:-password}@mariadb:3306/laravel' ;;
+        esac
+        printf "            DATABASE_URL: '\${SAIL_DATABASE_URL:-%s}'\n" "$url"
+        if [[ $runtime == rust ]]; then printf '            DB_CONNECTION: %s\n' "${url%%:*}"; fi
+        if [[ $runtime == go ]]; then
+            printf 'Sail: %s requires the go.laravel.com/db/%s driver registered in your app.\n' "$db" "$driver" >&2
+        elif ! grep -Fq "database-$driver" Cargo.toml; then
+            printf 'Sail: make sure the Laravel database-%s feature is enabled before using %s.\n' "$driver" "$db" >&2
+        fi
+    fi
+    if [[ -n $redis ]]; then printf "            REDIS_URL: 'redis://%s:6379'\n" "$redis"; fi
+}
+
+queue "$managed_app"
+{
+    printf '# Generated by Sail. Override app settings in your project Compose file.\nservices:\n    laravel.test:\n'
+    app_fields "../$asset_dir"
+    if [[ -f package.json ]]; then
+        for name in vite.config.{ts,mts,cts,js,mjs,cjs}; do
+            if [[ -f $name ]]; then
+                printf '        ports:\n            - "127.0.0.1:${VITE_PORT:-5173}:5173"\n'
+                break
+            fi
+        done
+    fi
+    app_dependencies
+    app_env
+} > "$stage/new/$managed_app"
+
+if [[ $legacy == true ]]; then
+    queue "$override"
+    {
+        printf '# Generated for an existing standalone Sail project. Base Compose is unchanged.\n'
+        printf 'include:\n    - path: .sail/services.yaml\n      project_directory: .\n'
+        printf 'services:\n    laravel.test:\n        networks:\n            - default\n            - sail\n'
+        app_dependencies
+        if [[ $published == true ]]; then
+            # A user-supplied legacy script need not implement `healthcheck`.
+            app_fields "./$asset_dir" http
+        fi
+    } > "$stage/new/$override"
+fi
+queue "$state"
+{
+    printf 'sail-catalog-v1\n%s\n%s\n%s\n%s\n' "$services" "$version" "$published" "$legacy"
+    sum "$stage/new/$managed_app"; sum "$sidecars"
+    if $legacy; then sum "$stage/new/$override"; else printf '%s\n' -; fi
+} > "$stage/new/$state"
+
+for f in "${files[@]}"; do
+    parents "$f"
+    if exists "$f"; then
+        regular "$f" || die "Refusing non-regular path: $f"
+        if [[ $f == "$state" && -n ${app_sum:-} ]]; then :
+        elif [[ $f == "$managed_app" && -n ${app_sum:-} && $(sum "$f") == "$app_sum" ]]; then :
+        elif [[ $f == "$managed_services" && -n ${services_sum:-} && $(sum "$f") == "$services_sum" ]]; then :
+        elif [[ $f == "$override" && -n ${override_sum:-} && $(sum "$f") == "$override_sum" ]]; then :
+        else die "Refusing to overwrite existing or customized $f."; fi
+        mkdir -p "$stage/old/$(dirname "$f")"; cp -p "$f" "$stage/old/$f"
+    fi
+done
+for f in "${files[@]}"; do
+    make_dirs "$f"
+    # Don't replace a foreign file that appeared after preflight. Delay signal
+    # handling across the atomic operation and its rollback journal entry.
+    trap 'interrupted=130' INT
+    trap 'interrupted=143' TERM HUP
+    if [[ -f "$stage/old/$f" ]]; then
+        regular "$f" && cmp -s "$f" "$stage/old/$f" || die "$f changed during generation; retry."
+        mv -f "$stage/new/$f" "$f"
+    else
+        ln "$stage/new/$f" "$f"
+    fi
+    committed+=("$f")
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    (( interrupted == 0 )) || exit "$interrupted"
+done
+if $check_model; then
+    resolved=$(docker compose --profile '*' config --services) || die 'Compose validation failed; restoring your configuration.'
+    for name in "${entries[@]}"; do
+        [[ $'\n'$resolved$'\n' == *$'\n'"$name"$'\n'* ]] || die "The customized Compose file does not load $name; restoring your configuration."
+    done
+fi
+printf 'Sail %s complete for %s (%s). Start with ./sail up -d.\n' "$action" "$runtime" "$services"

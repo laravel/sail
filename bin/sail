@@ -15,18 +15,6 @@ if [ "$MACHINE" == "UNKNOWN" ]; then
     exit 1
 fi
 
-# Installation works before the project has a Compose file or a running container.
-if [ "${1:-}" = install ]; then
-    shift
-    for installer in "$(dirname "${BASH_SOURCE[0]}")/sail-install" ./vendor/laravel/sail/bin/sail-install; do
-        if [ -x "$installer" ]; then
-            exec "$installer" "$@"
-        fi
-    done
-    echo "Run /path/to/sail/bin/sail install from your application directory." >&2
-    exit 1
-fi
-
 runtime=php
 if [ -f .sail/runtime ]; then
     runtime=$(<.sail/runtime)
@@ -35,6 +23,27 @@ if [ -f .sail/runtime ]; then
         *) echo "Unsupported runtime in .sail/runtime: $runtime" >&2; exit 1 ;;
     esac
 fi
+
+# The checkout installer works before Docker is running. Installed launchers can
+# also dispatch through the application's registered framework commands.
+case "${1:-}" in
+    install|add|publish)
+        operation=$1
+        shift
+        for installer in "$(dirname "${BASH_SOURCE[0]}")/sail-install" ./vendor/laravel/sail/bin/sail-install; do
+            if [ -x "$installer" ]; then
+                exec "$installer" "$operation" "$@"
+            fi
+        done
+        # A registered app can manage Sail in a one-off container before `up`.
+        # Don't pick a global sail-install: Cargo and Go install the same name.
+        case "$runtime" in
+            rust) set -- cargo run --locked -- "sail:$operation" "$@" ;;
+            go) set -- go run . "sail:$operation" "$@" ;;
+            php) set -- laravel "sail:$operation" "$@" ;;
+        esac
+        ;;
+esac
 
 # Determine if stdout is a terminal...
 if test -t 1; then
@@ -55,6 +64,10 @@ function display_help {
         echo "Laravel Sail ($runtime)"
         echo "  sail up -d | down | logs | shell"
         echo "  sail laravel COMMAND [args]    Run an application command"
+        echo "  sail laravel sail:install      Install the development environment"
+        echo "  sail laravel sail:add redis    Add a service"
+        echo "  sail laravel sail:publish      Publish editable Docker assets"
+        echo "  sail add redis | publish       Run a registered Sail command before startup"
         echo "  sail test [args]               Run the application tests"
         if [ "$runtime" = rust ]; then
             echo "  sail cargo fetch               Download project dependencies"
@@ -66,6 +79,7 @@ function display_help {
             echo "  sail go mod tidy               Reconcile go.mod and go.sum with imports"
         fi
         echo "  sail npm [args]                Run npm"
+        echo "  sail psql | mysql | redis      Open the client for a configured service"
         echo "Other commands and flags are passed to Docker Compose."
         exit 0
     fi
@@ -159,6 +173,8 @@ function display_help {
     echo "  ${GREEN}sail run ...${NC}   Run a command within the application container"
     echo
     echo "${YELLOW}Customization:${NC}"
+    echo "  ${GREEN}sail laravel sail:install${NC}   Install the development environment"
+    echo "  ${GREEN}sail laravel sail:add redis${NC} Add a service"
     echo "  ${GREEN}sail artisan sail:publish${NC}   Publish the Sail configuration files"
     echo "  ${GREEN}sail build --no-cache${NC}       Rebuild all of the Sail containers"
 
@@ -320,22 +336,17 @@ fi
 
 ARGS=()
 
-# Translate application commands before the PHP-specific aliases below.
+# Route runtime-specific commands through Sail's usual exec/TTY handling.
 if [ "$runtime" != php ]; then
     case "$runtime:$1" in
-        rust:laravel) shift; set -- cargo run --locked -- "$@" ;;
-        go:laravel)   shift; set -- go run . "$@" ;;
-        rust:test)    shift; set -- env CARGO_BUILD_JOBS=1 cargo test --locked "$@" ;;
-        go:test)      shift; set -- go test ./... "$@" ;;
-        *:npm|*:node|*:npx) ;;
-        *:shell|*:bash) shift; set -- bash "$@" ;;
-        *:run) shift ;;
+        rust:laravel) shift; set -- run cargo run --locked -- "$@" ;;
+        go:laravel)   shift; set -- run go run . "$@" ;;
+        rust:test)    shift; set -- run env CARGO_BUILD_JOBS=1 cargo test --locked "$@" ;;
+        go:test)      shift; set -- run go test ./... "$@" ;;
+        *:npm|*:node|*:npx|*:shell|*:bash|*:root-shell|*:root-bash|*:run) ;;
+        *:psql|*:mysql|*:mariadb|*:mongodb|*:redis|*:valkey) ;;
         *) exec "${COMPOSE_CMD[@]}" "$@" ;;
     esac
-    [ "$EXEC" = yes ] || sail_is_not_running
-    ARGS=(exec -u "$APP_USER")
-    [ -t 0 ] || ARGS+=(-T)
-    exec "${COMPOSE_CMD[@]}" "${ARGS[@]}" "$APP_SERVICE" "$@"
 fi
 
 # Proxy PHP commands to the "php" binary on the application container...
@@ -734,7 +745,12 @@ elif [ "$1" == "mongodb" ]; then
     if [ "$EXEC" == "yes" ]; then
         ARGS+=(exec)
         [ ! -t 0 ] && ARGS+=(-T)
-        ARGS+=(mongodb mongosh --port 27017 --username "$MONGODB_USERNAME" --password "$MONGODB_PASSWORD" --authenticationDatabase admin)
+        if [ "$runtime" = php ]; then
+            ARGS+=(mongodb mongosh --port 27017 --username "$MONGODB_USERNAME" --password "$MONGODB_PASSWORD" --authenticationDatabase admin)
+        else
+            # Compose, not the launcher shell, reads the standalone project's .env.
+            ARGS+=(mongodb sh -c 'exec mongosh --port 27017 --username "$MONGODB_INITDB_ROOT_USERNAME" --password "$MONGODB_INITDB_ROOT_PASSWORD" --authenticationDatabase admin "$@"' --)
+        fi
     else
         sail_is_not_running
     fi

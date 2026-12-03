@@ -1,13 +1,15 @@
 ARG SAIL_RUNTIME=rust
+ARG RUST_VERSION=1.99
+ARG GO_VERSION=1.27
 
 FROM node:24-bookworm-slim AS node
 
-FROM golang:1.27-bookworm AS go
+FROM golang:${GO_VERSION}-bookworm AS go
 ENV GOPATH=/home/sail/.cache/go \
     GOCACHE=/home/sail/.cache/go-build \
     GOFLAGS="-mod=readonly -p=2"
 
-FROM rust:1.99-bookworm AS rust
+FROM rust:${RUST_VERSION}-bookworm AS rust
 ENV CARGO_HOME=/home/sail/.cache/cargo \
     CARGO_TARGET_DIR=/home/sail/.cache/target \
     CARGO_BUILD_BUILD_DIR=/home/sail/.cache/target

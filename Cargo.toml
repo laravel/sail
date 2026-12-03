@@ -5,7 +5,19 @@ edition = "2021"
 license = "MIT"
 description = "Install Laravel Sail's Docker development environment into an existing application"
 repository = "https://github.com/laravel/sail"
-include = ["/native/bootstrap.py", "/native/main.rs", "/bin/sail", "/bin/sail-install", "/runtimes/standalone/*", "/LICENSE.md", "/README.md"]
+build = "native/build.rs"
+include = ["/native/*.rs", "/bin/sail", "/bin/sail-install", "/bin/sail-runtime", "/stubs/*.stub", "/database/**", "/runtimes/standalone/**", "/LICENSE.md", "/README.md"]
+
+[features]
+framework = ["dep:laravel-rust"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+laravel-rust = { version = "0.1.5", optional = true, default-features = false }
+tempfile = "3.20"
+
+[lib]
+path = "native/lib.rs"
 
 [[bin]]
 name = "sail-install"

@@ -1,286 +1,235 @@
-#!/usr/bin/env python3
-"""Install Sail into the Laravel application in the current directory."""
+#!/usr/bin/env bash
+# Detect the application before starting any language toolchain.
+set -eo pipefail
 
-import argparse
-import fcntl
-import json
-import os
-from pathlib import Path
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
-from contextlib import ExitStack
+action=install
+case "${1:-}" in install|add|publish) action=$1; shift ;; esac
 
+die() { echo "sail $action: $*" >&2; exit 1; }
+present() { [[ -e "$1" || -L "$1" ]]; }
+regular() { [[ -f "$1" && ! -L "$1" ]]; }
 
-BIN = Path(__file__).resolve().parent
-ASSETS = BIN.parent / "runtimes" / "standalone"
-COMPOSE_NAMES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
-PHP_LAUNCHER = b"""#!/usr/bin/env bash
+requested=
+args=()
+while (($#)); do
+    case "$1" in
+        --runtime|--runtime=*)
+            previous_runtime=$requested
+            if [[ "$1" == --runtime ]]; then
+                (($# >= 2)) || die '--runtime requires php, rust or go.'
+                shift
+                requested=$1
+            else
+                requested=${1#*=}
+            fi
+            case "$requested" in php|rust|go) ;; *) die "invalid choice for --runtime: $requested (choose php, rust or go)." ;; esac
+            [[ -z "$previous_runtime" || "$previous_runtime" == "$requested" ]] || die 'Conflicting --runtime options.'
+            ;;
+        -h|--help)
+            echo 'Usage: sail-install [install|add|publish] [--runtime php|rust|go] [options]'
+            echo 'Run from the application root. The default command is install.'
+            echo 'Select services with install --with=SERVICES or add SERVICES (comma-separated).'
+            echo 'PHP install also accepts --php=VERSION, --devcontainer and --no-interaction.'
+            echo 'Rust and Go install accept --rust=VERSION or --go=VERSION, --devcontainer and --no-interaction.'
+            exit 0 ;;
+        *) args+=("$1") ;;
+    esac
+    shift
+done
+
+# Preserve the original PHP shim byte-for-byte: an existing shim is a runtime
+# marker even in a project that has since acquired a second Laravel manifest.
+php_launcher() {
+    cat <<'LAUNCHER'
+#!/usr/bin/env bash
 if [ "${1:-}" = laravel ]; then
     shift
     set -- artisan "$@"
 fi
 exec ./vendor/bin/sail "$@"
-"""
+LAUNCHER
+}
 
+installed=
+if present .sail; then
+    if [[ ! -d .sail || -L .sail ]] || ! regular .sail/runtime; then
+        die 'Conflicting or incomplete .sail installation; nothing was changed.'
+    fi
+    for candidate in rust go; do
+        if cmp -s .sail/runtime <(printf '%s\n' "$candidate"); then installed=$candidate; break; fi
+    done
+    [[ "$installed" ]] || die 'Unrecognized .sail/runtime; nothing was changed.'
+elif regular sail && [[ -x sail ]] && cmp -s sail <(php_launcher); then
+    installed=php
+fi
+if [[ "$installed" ]]; then
+    [[ ! "$requested" || "$requested" == "$installed" ]] ||
+        die "This project is already configured for $installed, not $requested."
+    requested=$installed
+fi
 
-class InstallError(Exception):
-    pass
+detect_php() {
+    # Read JSON structurally: require-dev, nested require objects, scripts
+    # and escaped quotes in strings are not production dependencies.
+    LC_ALL=C awk '
+        function invalid() { exit 2 }
+        function token() {
+            sub(/^[[:space:]]+/, "", json)
+            if (match(json, /^"([^"\\[:cntrl:]]|\\(["\\\/bfnrt]|u[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]]))*"/)) {
+                t = "string:" substr(json, 2, RLENGTH-2); json = substr(json, RLENGTH+1)
+            } else if (match(json, /^(true|false|null|-?(0|[1-9][0-9]*)(\.[0-9]+)?([Ee][-+]?[0-9]+)?)/)) {
+                t = "literal"; json = substr(json, RLENGTH+1)
+            } else { t = substr(json, 1, 1); json = substr(json, 2) }
+        }
+        # Only ASCII dependency keys can match. Decode JSON slash/Unicode
+        # escapes there; avoid materializing decoded values or Unicode tables.
+        function key_name(s,    out,esc,code,i) {
+            while (match(s,/\\/)) {
+                out = out substr(s,1,RSTART-1); s = substr(s,RSTART+1); esc = substr(s,1,1)
+                if (esc == "/") { out = out "/"; s = substr(s,2) }
+                else if (esc == "u") {
+                    code = 0
+                    for (i=2; i<=5; i++) code = code*16 + index("0123456789abcdef",tolower(substr(s,i,1)))-1
+                    if (code < 32 || code > 126) return ""
+                    out = out sprintf("%c",code); s = substr(s,6)
+                } else return ""
+            }
+            return out s
+        }
+        function value(scope,    key) {
+            if (t == "{") {
+                token()
+                if (t != "}") while (1) {
+                    if (substr(t,1,7) != "string:") invalid()
+                    key = key_name(substr(t,8)); token(); if (t != ":") invalid(); token()
+                    if (scope == "require" && key == "laravel/framework") found = 1
+                    value(scope == "root" && key == "require" ? "require" : "")
+                    if (t == "}") break
+                    if (t != ",") invalid(); token()
+                }
+            } else if (t == "[") {
+                token()
+                if (t != "]") while (1) {
+                    value(""); if (t == "]") break
+                    if (t != ",") invalid(); token()
+                }
+            } else if (substr(t,1,7) != "string:" && t != "literal") invalid()
+            token()
+        }
+        { json = json $0 "\n" }
+        END {
+            sub(/^\357\273\277/, "", json); token()
+            if (t != "{") invalid(); value("root"); if (t != "") invalid()
+            exit !found
+        }' composer.json
+}
 
+detect_rust() {
+    # Inspect package dependency tables, including target-specific sections,
+    # inline tables, and renamed crates. Tokenize quoted keys and values so
+    # comments, feature lists and metadata cannot masquerade as dependencies.
+    LC_ALL=C awk '
+        function flush(    k) {
+            for (k in deps) { if (deps[k] == ":laravel-rust") found = 1; delete deps[k] }
+        }
+        function statement(    i,k,level) {
+            if (v[1] == "[") {
+                flush(); section = 0; subdep = ""
+                if (n == 3 && v[2] == ":package" && v[3] == "]") app = 1
+                i = (v[2] == ":target" && v[3] == "." && v[5] == ".") ? 6 : 2
+                if (v[i] == ":dependencies" && v[n] == "]") {
+                    if (n == i+1) section = 1
+                    if (n == i+3 && v[i+1] == ".") { section = 1; subdep = v[i+2]; deps[subdep] = subdep }
+                }
+            } else if (section) {
+                k = v[1]
+                if (subdep != "") {
+                    if (k == ":package" && v[2] == "=") deps[subdep] = v[3]
+                } else if (v[2] == "=") {
+                    deps[k] = k
+                    if (v[3] == "{") for (i=4; i<n; i++) {
+                        if (!level && (v[i-1] == "{" || v[i-1] == ",") && v[i] == ":package" && v[i+1] == "=") deps[k] = v[i+2]
+                        if (v[i] == "[" || v[i] == "{") level++
+                        if (v[i] == "]" || v[i] == "}") level--
+                    }
+                } else if (v[2] == "." && v[4] == "=") {
+                    if (!(k in deps)) deps[k] = k
+                    if (v[3] == ":package") deps[k] = v[5]
+                }
+            }
+            for (i=1; i<=n; i++) delete v[i]
+            n = 0
+        }
+        {
+            line = $0
+            while (length(line)) {
+                if (multi != "") {
+                    p = index(line, multi); if (!p) break
+                    line = substr(line,p+3); multi = ""; continue
+                }
+                if (match(line,/^[[:space:]]+/)) { line = substr(line,RLENGTH+1); continue }
+                c = substr(line,1,1)
+                if (c == "#") break
+                if (c == "\"" || c == "\047") {
+                    if (substr(line,1,3) == c c c) { multi = c c c; v[++n] = ":"; line = substr(line,4); continue }
+                    if (!match(line,/^"([^"\\]|\\.)*"|^\047[^\047]*\047/)) { bad = 1; exit }
+                    v[++n] = ":" substr(line,2,RLENGTH-2); line = substr(line,RLENGTH+1)
+                } else if (match(line,/^[^][{},.="#\047[:space:]]+/)) {
+                    v[++n] = ":" substr(line,1,RLENGTH); line = substr(line,RLENGTH+1)
+                } else {
+                    v[++n] = c; line = substr(line,2)
+                    if (c == "[" || c == "{") depth++
+                    if (c == "]" || c == "}") depth--
+                }
+            }
+            if (!depth && multi == "") statement()
+        }
+        END { flush(); if (bad || multi != "" || depth != 0) exit 2; exit !(app && found) }
+    ' Cargo.toml
+}
 
-def interrupted(signum, frame):
-    raise InstallError("Installation interrupted.")
+detect_go() {
+    LC_ALL=C awk '
+        {
+            pos = index($0, "//"); comment = pos ? substr($0,pos+2) : ""
+            if (pos) $0 = substr($0,1,pos-1)
+            if ($1 == "require" && $2 == "(") { block = 1; next }
+            if ($1 == ")") { block = 0; next }
+            if (comment ~ /^[[:space:]]*indirect([;[:space:]]|$)/) next
+            if (block && NF == 2) mod = $1
+            else if ($1 == "require" && NF == 3) mod = $2
+            else next
+            if (mod == "go.laravel.com" || mod == "\"go.laravel.com\"" || mod == "`go.laravel.com`") found = 1
+        }
+        END { exit !found }
+    ' go.mod
+}
 
+candidates=()
+for candidate in php rust go; do
+    [[ ! "$requested" || "$candidate" == "$requested" ]] || continue
+    case "$candidate" in php) manifest=composer.json ;; rust) manifest=Cargo.toml ;; go) manifest=go.mod ;; esac
+    [[ -f "$manifest" ]] || continue
+    if "detect_$candidate"; then
+        candidates+=("$candidate")
+    elif [[ $? != 1 ]]; then
+        die "Cannot read $manifest."
+    fi
+done
+((${#candidates[@]})) || die 'No matching Laravel application. Run from the application root with laravel/framework, laravel-rust, or go.laravel.com as a dependency.'
+((${#candidates[@]} == 1)) || die "Detected ${candidates[*]}. Choose one with --runtime."
+runtime=${candidates[0]}
 
-def present(path):
-    return os.path.lexists(path)
-
-
-def regular(path):
-    return path.is_file() and not path.is_symlink()
-
-
-def detects_php():
-    with open("composer.json", encoding="utf-8-sig") as manifest:
-        dependencies = json.load(manifest).get("require", {})
-        return isinstance(dependencies, dict) and "laravel/framework" in dependencies
-
-
-def detects_rust():
-    try:
-        import tomllib
-    except ImportError:
-        raise InstallError("Reading Cargo.toml requires Python 3.11 or newer.") from None
-    with open("Cargo.toml", "rb") as manifest:
-        cargo = tomllib.load(manifest)
-    if "package" not in cargo:
-        return False
-    for section in (cargo, *cargo.get("target", {}).values()):
-        for name, dependency in section.get("dependencies", {}).items():
-            package = dependency.get("package", name) if isinstance(dependency, dict) else name
-            if package == "laravel-rust":
-                return True
-    return False
-
-
-def detects_go():
-    in_require = False
-    for line in Path("go.mod").read_text().splitlines():
-        directive, _, comment = line.partition("//")
-        tokens = directive.split()
-        if tokens == ["require", "("]:
-            in_require = True
-        elif tokens == [")"]:
-            in_require = False
-        else:
-            dep = tokens if in_require else tokens[1:] if tokens[:1] == ["require"] else []
-            if len(dep) == 2 and dep[0].strip('"`') == "go.laravel.com" and comment.strip() != "indirect":
-                return True
-    return False
-
-
-def select_runtime(requested):
-    candidates = []
-    for runtime, manifest, detect in (
-        ("php", "composer.json", detects_php),
-        ("rust", "Cargo.toml", detects_rust),
-        ("go", "go.mod", detects_go),
-    ):
-        if (requested is None or requested == runtime) and Path(manifest).is_file():
-            try:
-                if detect():
-                    candidates.append(runtime)
-            except (ValueError, AttributeError, TypeError) as error:
-                raise InstallError(f"Cannot read {manifest}: {error}") from error
-    if not candidates:
-        raise InstallError("No matching Laravel application. Run from the application root with "
-                           "laravel/framework, laravel-rust, or go.laravel.com as a dependency.")
-    if len(candidates) > 1:
-        raise InstallError(f"Detected {', '.join(candidates)}. Choose one with --runtime.")
-    return candidates[0]
-
-
-def compose_file():
-    files = [Path(name) for name in COMPOSE_NAMES if present(name)]
-    if len(files) > 1:
-        raise InstallError(f"Multiple Compose files found: {', '.join(map(str, files))}.")
-    if files and not regular(files[0]):
-        raise InstallError(f"Refusing non-regular Compose path: {files[0]}.")
-    return files[0] if files else None
-
-
-def publish(staged, destination, rollback):
-    # Hard-linking a staged file publishes it atomically, without replacing an existing name.
-    os.link(staged, destination)
-    rollback.callback(destination.unlink)
-
-
-def install_compiled(runtime, compose):
-    local = Path(".sail")
-    launcher = Path("sail")
-    files = ("Dockerfile", "start", "vite.mjs")
-    if present(local):
-        complete = (compose and regular(launcher) and os.access(launcher, os.X_OK)
-                    and all(regular(local / name) for name in files))
-        if not complete:
-            raise InstallError("Conflicting or incomplete .sail installation; nothing was changed.")
-        return
-    if compose or present(launcher):
-        raise InstallError(f"Refusing to overwrite existing {compose or './sail'}.")
-    with tempfile.TemporaryDirectory(dir=".") as scratch, ExitStack() as rollback:
-        stage = Path(scratch)
-        shutil.copy2(BIN / "sail", stage / "sail")
-        for name in files:
-            shutil.copy2(ASSETS / name, stage / name)
-        template = (ASSETS / "compose.yaml").read_text()
-        (stage / "compose.yaml").write_text(template.replace("__SAIL_RUNTIME__", runtime))
-        (stage / "runtime").write_text(runtime + "\n")
-        local.mkdir()
-        rollback.callback(local.rmdir)
-        for name in files:
-            publish(stage / name, local / name, rollback)
-        publish(stage / "sail", launcher, rollback)
-        publish(stage / "compose.yaml", Path("compose.yaml"), rollback)
-        publish(stage / "runtime", local / "runtime", rollback)
-        rollback.pop_all()
-
-
-def php_launcher(path):
-    return regular(path) and os.access(path, os.X_OK) and path.read_bytes() == PHP_LAUNCHER
-
-
-def remove_generated_file(path):
-    if regular(path):
-        path.unlink()
-
-
-def run_artisan(stage, rollback, options):
-    if not regular(Path(".env")):
-        raise InstallError("Configure a regular .env file for the PHP application first.")
-    for name in ("phpunit.xml", "phpunit.xml.dist"):
-        if present(name) and not regular(Path(name)):
-            raise InstallError(f"Refusing non-regular {name}.")
-    if "--devcontainer" in options:
-        folder = Path(".devcontainer")
-        config = folder / "devcontainer.json"
-        if (present(folder) and (folder.is_symlink() or not folder.is_dir())) or present(config):
-            raise InstallError("Refusing to overwrite an existing devcontainer configuration.")
-        if not present(folder):
-            folder.mkdir()
-            rollback.callback(folder.rmdir)
-        rollback.callback(remove_generated_file, config)
-    for name in (*COMPOSE_NAMES, "phpunit.xml"):
-        if not present(name):
-            rollback.callback(remove_generated_file, Path(name))
-    # Keep Artisan's selected service settings on success; roll them back if
-    # scaffolding or publishing the launcher fails.
-    for name in (".env", "phpunit.xml", "phpunit.xml.dist"):
-        if present(name):
-            saved = stage / name
-            shutil.copy2(name, saved)
-            rollback.callback(os.replace, saved, name)
-    if not sys.stdin.isatty() and "--no-interaction" not in options:
-        options.append("--no-interaction")
-    subprocess.run(["php", "artisan", "sail:install", *options], check=True)
-    if not compose_file():
-        raise InstallError("Artisan did not create a Compose file; no launcher installed.")
-
-
-def install_php(compose, options):
-    launcher = Path("sail")
-    if present(launcher) and not (php_launcher(launcher) and compose):
-        raise InstallError("Refusing to replace existing or incomplete ./sail launcher.")
-    if not (Path("artisan").is_file() and Path("vendor/bin/sail").is_file()
-            and os.access("vendor/bin/sail", os.X_OK)):
-        raise InstallError("Install the project's Composer dependencies, including laravel/sail "
-                           "(composer require laravel/sail --dev), before installing PHP Sail.")
-    if compose:
-        # Use the same YAML parser as Artisan; don't adopt an unrelated Compose environment.
-        check = ('require "vendor/autoload.php"; '
-                 '$c = Symfony\\Component\\Yaml\\Yaml::parseFile($argv[1]); '
-                 'exit(is_array($c["services"]["laravel.test"] ?? null) ? 0 : 1);')
-        if subprocess.run(["php", "-r", check, str(compose)]).returncode:
-            raise InstallError(f"Cannot identify a Laravel Sail service in {compose}; file preserved.")
-        if options:
-            print(f"Kept {compose} unchanged; Artisan install options apply only to a fresh installation.")
-        if present(launcher):
-            return
-    with tempfile.TemporaryDirectory(dir=".") as scratch, ExitStack() as rollback:
-        stage = Path(scratch)
-        script = stage / "sail"
-        script.write_bytes(PHP_LAUNCHER)
-        script.chmod(0o755)
-        if not compose:
-            run_artisan(stage, rollback, options)
-        publish(script, launcher, rollback)
-        rollback.pop_all()
-
-
-def main():
-    parser = argparse.ArgumentParser(prog="sail install", description=__doc__, allow_abbrev=False)
-    parser.add_argument("--runtime", choices=("php", "rust", "go"))
-    php = parser.add_argument_group("options passed to Artisan on a fresh PHP installation")
-    php.add_argument("--with", dest="services", metavar="SERVICES")
-    php.add_argument("--php", metavar="VERSION")
-    php.add_argument("--devcontainer", action="store_true")
-    php.add_argument("--no-interaction", "-n", action="store_true")
-    args = parser.parse_args()
-    options = []
-    if args.services is not None:
-        options.append("--with=" + args.services)
-    if args.php is not None:
-        options.append("--php=" + args.php)
-    if args.devcontainer:
-        options.append("--devcontainer")
-    if args.no_interaction:
-        options.append("--no-interaction")
-    # Two concurrent Artisan processes must not stage or restore each other's .env.
-    directory = os.open(".", os.O_RDONLY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise InstallError("Another installation is in progress.") from None
-    try:
-        signal.signal(signal.SIGTERM, interrupted)
-        signal.signal(signal.SIGHUP, interrupted)
-        install(args.runtime, options)
-    finally:
-        os.close(directory)
-
-
-def install(runtime, options):
-    marker = Path(".sail/runtime")
-    if present(".sail"):
-        if Path(".sail").is_symlink() or not regular(marker):
-            raise InstallError("Conflicting or incomplete .sail installation; nothing was changed.")
-        saved = marker.read_bytes()
-        if saved not in (b"go\n", b"rust\n"):
-            raise InstallError("Unrecognized .sail/runtime; nothing was changed.")
-        installed = saved.decode().strip()
-        if runtime and runtime != installed:
-            raise InstallError(f"This project is already configured for {installed}, not {runtime}.")
-        runtime = installed
-    elif php_launcher(Path("sail")):
-        if runtime and runtime != "php":
-            raise InstallError(f"This project is already configured for php, not {runtime}.")
-        runtime = "php"
-    runtime = select_runtime(runtime)
-    compose = compose_file()
-    if runtime == "php":
-        install_php(compose, options)
-    else:
-        if options:
-            raise InstallError("Artisan install options apply only to PHP applications.")
-        install_compiled(runtime, compose)
-    print(f"Sail is configured for {runtime}. Start it with ./sail up -d.")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        sys.exit("sail install: Installation interrupted.")
-    except (InstallError, OSError, subprocess.CalledProcessError) as error:
-        sys.exit(f"sail install: {error}")
+script=${BASH_SOURCE[0]}
+while [[ -L "$script" ]]; do
+    target=$(readlink "$script")
+    case "$target" in /*) script=$target ;; *) script=$(dirname "$script")/$target ;; esac
+done
+bin=$(cd -P -- "$(dirname -- "$script")" && pwd)
+if [[ "$runtime" == php ]]; then
+    # shellcheck source=sail-install-php
+    source "$bin/sail-install-php"
+    php_sail "$action" "${args[@]}"
+else
+    exec bash "$bin/sail-runtime" "$runtime" "$action" "${args[@]}"
+fi

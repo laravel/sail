@@ -67,6 +67,8 @@ for runtime in rust go; do
     check test 'argument with spaces'
     expected_args=("${app[@]}" npm run build)
     check npm run build
+    expected_args=(compose exec -T redis redis-cli PING)
+    check redis PING
     expected_args=(compose up -d)
     check up -d
 
@@ -79,6 +81,12 @@ for runtime in rust go; do
         echo 'A Compose status failure should not start a package manager.' >&2
         exit 1
     fi
+    # A generated launcher has no sibling installer binary.
+    checkout_sail=$sail
+    cp "$sail" "$work/sail"; sail=$work/sail
+    expected_args=(compose run --rm --no-deps -u sail -T laravel.test "${cli[@]}" sail:add redis)
+    skip_checks='' running_service='' check add redis
+    sail=$checkout_sail
 done
 
 printf 'unknown\n' > .sail/runtime

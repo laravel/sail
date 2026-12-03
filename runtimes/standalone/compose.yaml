@@ -1,16 +1,15 @@
+include:
+    - path:
+          - .sail/services.yaml
+          - .sail/services.local.yaml
+      project_directory: .
+
 services:
     laravel.test:
-        build:
-            context: ./.sail
-            args:
-                SAIL_RUNTIME: __SAIL_RUNTIME__
-                SAIL_UID: ${SAIL_UID:-1000}
-                SAIL_GID: ${SAIL_GID:-1000}
+        extends:
+            file: .sail/app.yaml
+            service: laravel.test
         init: true
-        command: ["bash", ".sail/start"]
-        depends_on:
-            pgsql:
-                condition: service_healthy
         environment:
             SAIL_RUNTIME: __SAIL_RUNTIME__
             LARAVEL_SAIL: "1"
@@ -19,33 +18,15 @@ services:
             SERVER_HOST: 0.0.0.0
             SERVER_PORT: "8000"
             VITE_PORT: ${VITE_PORT:-5173}
-            DATABASE_URL: postgres://postgres:local@pgsql:5432/laravel
             CARGO_BUILD_JOBS: "4"
+        networks:
+            - sail
         ports:
             - "127.0.0.1:${APP_PORT:-8000}:8000"
-            - "127.0.0.1:${VITE_PORT:-5173}:5173"
         volumes:
             - .:/app
             - node_modules:/app/node_modules
             - tool_cache:/home/sail/.cache
-        healthcheck:
-            test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8000/up && curl -fsS -o /dev/null http://localhost:5173/@vite/client"]
-            interval: 5s
-            timeout: 5s
-            start_period: 15m
-    pgsql:
-        image: postgres:18-alpine
-        environment:
-            POSTGRES_DB: laravel
-            POSTGRES_PASSWORD: local
-        volumes:
-            - postgres_data:/var/lib/postgresql
-        healthcheck:
-            test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "laravel"]
-            interval: 2s
-            timeout: 5s
-            retries: 30
 volumes:
     node_modules:
     tool_cache:
-    postgres_data:

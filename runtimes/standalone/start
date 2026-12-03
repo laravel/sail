@@ -1,10 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-deps=$(sha256sum package-lock.json package.json)
-if [[ ! -x node_modules/.bin/concurrently || "$deps" != "$(cat node_modules/.sail-deps 2>/dev/null || true)" ]]; then
-    npm ci --no-audit --no-fund
-    printf '%s\n' "$deps" > node_modules/.sail-deps
+shopt -s nullglob
+vite_configs=(vite.config.{ts,mts,cts,js,mjs,cjs})
+frontend=false
+if [[ -f package.json && ${#vite_configs[@]} -gt 0 ]]; then
+    frontend=true
+fi
+
+if [[ ${1:-} == healthcheck ]]; then
+    curl -fsS -o /dev/null "http://127.0.0.1:${SERVER_PORT:-8000}/up"
+    if "$frontend"; then
+        curl -fsS -o /dev/null http://127.0.0.1:5173/@vite/client
+    fi
+    exit 0
 fi
 
 case "$SAIL_RUNTIME" in
@@ -15,17 +24,57 @@ case "$SAIL_RUNTIME" in
     go) cli=(go run .) ;;
     *) echo "Unsupported runtime: $SAIL_RUNTIME" >&2; exit 1 ;;
 esac
-if [[ ! -f .env ]]; then
+if [[ ! -e .env && -f .env.example ]]; then
     (umask 077; cp .env.example .env)
 fi
-if ! node --env-file=.env -e 'process.exit(process.env.APP_KEY ? 0 : 1)'; then
+if [[ -z ${APP_KEY:-} ]] && ! awk '
+    /^[[:space:]]*(export[[:space:]]+)?APP_KEY[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        found = ($0 !~ /^(""|\047\047)?[[:space:]]*(#.*)?\r?$/)
+    }
+    END { exit !found }
+' .env 2>/dev/null; then
     "${cli[@]}" key:generate
 fi
-"${cli[@]}" migrate
+if [[ -n ${DATABASE_URL:-} ]]; then
+    "${cli[@]}" migrate
+fi
 
-trap 'rm -f public/hot' EXIT
-node_modules/.bin/concurrently --kill-others --names server,queue,vite \
-    'npm run dev:server' 'npm run dev:queue' 'node .sail/vite.mjs' &
-dev=$!
-trap 'kill -TERM "$dev" 2>/dev/null || true' TERM INT
-wait "$dev"
+if ! "$frontend"; then
+    # A previous Vite container may have been killed before its exit trap ran.
+    rm -f public/hot
+    exec "${cli[@]}"
+fi
+
+if [[ -f package-lock.json ]]; then
+    deps=$(sha256sum package-lock.json package.json)
+    if [[ "$deps" != "$(cat node_modules/.sail-deps 2>/dev/null || true)" ]]; then
+        npm ci --no-audit --no-fund
+        printf '%s\n' "$deps" > node_modules/.sail-deps
+    fi
+else
+    npm install --no-audit --no-fund
+fi
+
+# Use the application's watchers when supplied; custom apps need no special npm scripts.
+component() {
+    local name=$1
+    shift
+    if node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "dev:$name"; then
+        exec npm run "dev:$name"
+    fi
+    exec "${cli[@]}" "$@"
+}
+
+pids=()
+cleanup() {
+    kill "${pids[@]}" 2>/dev/null || true
+    rm -f public/hot
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+component server & pids+=("$!")
+component queue queue:work & pids+=("$!")
+node "$(dirname "$0")/vite.mjs" & pids+=("$!")
+wait -n
