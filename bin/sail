@@ -15,6 +15,27 @@ if [ "$MACHINE" == "UNKNOWN" ]; then
     exit 1
 fi
 
+# Installation works before the project has a Compose file or a running container.
+if [ "${1:-}" = install ]; then
+    shift
+    for installer in "$(dirname "${BASH_SOURCE[0]}")/sail-install" ./vendor/laravel/sail/bin/sail-install; do
+        if [ -x "$installer" ]; then
+            exec "$installer" "$@"
+        fi
+    done
+    echo "Run /path/to/sail/bin/sail install from your application directory." >&2
+    exit 1
+fi
+
+runtime=php
+if [ -f .sail/runtime ]; then
+    runtime=$(<.sail/runtime)
+    case "$runtime" in
+        php|rust|go) ;;
+        *) echo "Unsupported runtime in .sail/runtime: $runtime" >&2; exit 1 ;;
+    esac
+fi
+
 # Determine if stdout is a terminal...
 if test -t 1; then
     # Determine if colors are supported...
@@ -30,6 +51,20 @@ fi
 
 # Function that prints the available commands...
 function display_help {
+    if [ "$runtime" != php ]; then
+        echo "Laravel Sail ($runtime)"
+        echo "  sail up -d | down | logs | shell"
+        echo "  sail laravel COMMAND [args]    Run an application command"
+        echo "  sail test [args]               Run the application tests"
+        if [ "$runtime" = rust ]; then
+            echo "  sail cargo [args]              Run Cargo"
+        else
+            echo "  sail go [args]                 Run Go"
+        fi
+        echo "  sail npm [args]                Run npm"
+        echo "Other commands and flags are passed to Docker Compose."
+        exit 0
+    fi
     echo "Laravel Sail"
     echo
     echo "${YELLOW}Usage:${NC}" >&2
@@ -45,6 +80,7 @@ function display_help {
     echo "  ${GREEN}sail ps${NC}        Display the status of all containers"
     echo
     echo "${YELLOW}Artisan Commands:${NC}"
+    echo "  ${GREEN}sail laravel ...${NC}          Alias for 'sail artisan'"
     echo "  ${GREEN}sail artisan ...${NC}          Run an Artisan command"
     echo "  ${GREEN}sail artisan queue:work${NC}"
     echo
@@ -134,16 +170,24 @@ else
     display_help
 fi
 
-# Source the ".env" file so Laravel's environment variables are available...
-# shellcheck source=/dev/null
-if [ -n "$APP_ENV" ] && [ -f ./.env."$APP_ENV" ]; then
-  source ./.env."$APP_ENV";
+# Keep the existing PHP environment handling. For standalone projects Compose
+# reads .env itself; a framework dotenv file need not be a valid shell script.
+if [ "$runtime" != php ]; then
+    SAIL_UID=${SAIL_UID:-$(id -u)}
+    SAIL_GID=${SAIL_GID:-$(id -g)}
+    export SAIL_UID SAIL_GID
+elif [ -n "$APP_ENV" ] && [ -f ./.env."$APP_ENV" ]; then
+    # shellcheck source=/dev/null
+    source ./.env."$APP_ENV"
 elif [ -f ./.env ]; then
-  source ./.env;
+    # shellcheck source=/dev/null
+    source ./.env
 fi
 
 # Define environment variables...
-export APP_PORT=${APP_PORT:-80}
+if [ "$runtime" = php ]; then
+    export APP_PORT=${APP_PORT:-80}
+fi
 export APP_SERVICE=${APP_SERVICE:-"laravel.test"}
 export APP_USER=${APP_USER:-"sail"}
 export DB_PORT=${DB_PORT:-3306}
@@ -163,7 +207,11 @@ export SAIL_DOCKER_BINARY=${SAIL_DOCKER_BINARY:-"docker"}
 function sail_is_not_running {
     echo "${BOLD}Sail is not running.${NC}" >&2
     echo "" >&2
-    echo "${BOLD}You may Sail using the following commands:${NC} './vendor/bin/sail up' or './vendor/bin/sail up -d'" >&2
+    if [ "$runtime" = php ]; then
+        echo "${BOLD}You may Sail using the following commands:${NC} './vendor/bin/sail up' or './vendor/bin/sail up -d'" >&2
+    else
+        echo "Start it with './sail up -d'." >&2
+    fi
 
     exit 1
 }
@@ -247,6 +295,24 @@ if [ -z "$SAIL_SKIP_CHECKS" ]; then
 fi
 
 ARGS=()
+
+# Translate application commands before the PHP-specific aliases below.
+if [ "$runtime" != php ]; then
+    case "$runtime:$1" in
+        rust:laravel) shift; set -- cargo run --locked -- "$@" ;;
+        go:laravel)   shift; set -- go run . "$@" ;;
+        rust:test)    shift; set -- env CARGO_BUILD_JOBS=1 cargo test --locked "$@" ;;
+        go:test)      shift; set -- go test ./... "$@" ;;
+        rust:cargo|go:go|*:npm|*:node|*:npx) ;;
+        *:shell|*:bash) shift; set -- bash "$@" ;;
+        *:run) shift ;;
+        *) exec "${COMPOSE_CMD[@]}" "$@" ;;
+    esac
+    [ "$EXEC" = yes ] || sail_is_not_running
+    ARGS=(exec -u "$APP_USER")
+    [ -t 0 ] || ARGS+=(-T)
+    exec "${COMPOSE_CMD[@]}" "${ARGS[@]}" "$APP_SERVICE" "$@"
+fi
 
 # Proxy PHP commands to the "php" binary on the application container...
 if [ "$1" == "php" ]; then
@@ -346,7 +412,7 @@ elif [ "$1" == "cpx" ]; then
     fi
 
 # Proxy Artisan commands to the "artisan" binary on the application container...
-elif [ "$1" == "artisan" ] || [ "$1" == "art" ] || [ "$1" == "a" ]; then
+elif [ "$1" == "artisan" ] || [ "$1" == "art" ] || [ "$1" == "a" ] || [ "$1" == "laravel" ]; then
     shift 1
 
     if [ "$EXEC" == "yes" ]; then

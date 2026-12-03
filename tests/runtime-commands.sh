@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -eu
+
+sail="$(cd "$(dirname "$0")/.." && pwd)/bin/sail"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+mkdir .sail
+
+# Expose argument boundaries (including spaces) without needing a Docker daemon.
+cat > docker <<'MOCK'
+#!/usr/bin/env bash
+printf '<%s>\n' "$@"
+MOCK
+chmod +x docker
+invoke() {
+    env -i PATH="$PATH" HOME="$work" SAIL_DOCKER_BINARY="$work/docker" SAIL_SKIP_CHECKS=1 "$sail" "$@"
+}
+
+check() {
+    local expected actual
+    expected=$(printf '<%s>\n' "${expected_args[@]}")
+    actual=$(invoke "$@" </dev/null)
+    if [[ "$expected" != "$actual" ]]; then
+        printf 'sail %s\nexpected:\n%s\nactual:\n%s\n' "$*" "$expected" "$actual" >&2
+        exit 1
+    fi
+}
+
+app=(compose exec -u sail -T laravel.test)
+expected_args=("${app[@]}" php artisan route:list)
+check laravel route:list
+check art route:list
+expected_args=("${app[@]}" php artisan test '--filter=with spaces')
+check test '--filter=with spaces'
+expected_args=(compose go version)
+check go version
+
+# A standalone project's dotenv file is for Compose, not the shell.
+printf 'APP_NAME=Laravel Demo\n' > .env
+for runtime in rust go; do
+    printf '%s\n' "$runtime" > .sail/runtime
+    if [[ "$runtime" = rust ]]; then
+        cli=(cargo run --locked --)
+        tests=(env CARGO_BUILD_JOBS=1 cargo test --locked)
+        expected_args=("${app[@]}" cargo fmt --check)
+        check cargo fmt --check
+        expected_args=(compose go version)
+        check go version
+    else
+        cli=(go run .)
+        tests=(go test ./...)
+        expected_args=("${app[@]}" go version)
+        check go version
+        expected_args=(compose cargo --version)
+        check cargo --version
+    fi
+    expected_args=("${app[@]}" "${cli[@]}" route:list '--name=a b')
+    check laravel route:list '--name=a b'
+    expected_args=("${app[@]}" "${tests[@]}" 'argument with spaces')
+    check test 'argument with spaces'
+    expected_args=("${app[@]}" npm run build)
+    check npm run build
+    expected_args=(compose up -d)
+    check up -d
+done
+
+printf 'unknown\n' > .sail/runtime
+if invoke up > /dev/null 2>&1; then
+    echo 'Invalid runtime marker was accepted' >&2
+    exit 1
+fi
+
+echo 'Runtime command tests passed.'
