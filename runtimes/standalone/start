@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-shopt -s nullglob
-vite_configs=(vite.config.{ts,mts,cts,js,mjs,cjs})
 frontend=false
-if [[ -f package.json && ${#vite_configs[@]} -gt 0 ]]; then
-    frontend=true
+if [[ -f package.json ]]; then
+    for config in vite.config.{ts,mts,cts,js,mjs,cjs}; do
+        if [[ -f "$config" ]]; then
+            frontend=true
+            break
+        fi
+    done
 fi
 
 if [[ ${1:-} == healthcheck ]]; then

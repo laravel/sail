@@ -35,8 +35,18 @@ for SAIL_RUNTIME in rust go; do
     [[ $(wc -l < calls) -eq 1 ]]
 done
 printf '{}\n' > package.json
-: > vite.config.ts
-: > calls
-bash "$start" healthcheck
-grep -q '/@vite/client$' calls
+for SAIL_RUNTIME in rust go; do
+    : > calls
+    env -u DATABASE_URL bash "$start"
+    bash "$start" healthcheck
+    [[ $(wc -l < calls) -eq 2 ]]
+    grep -q '/up$' calls
+done
+for config in vite.config.{ts,mts,cts,js,mjs,cjs}; do
+    touch "$config"
+    : > calls
+    bash "$start" healthcheck
+    grep -q '/@vite/client$' calls
+    rm "$config"
+done
 echo 'API and frontend readiness checks passed.'

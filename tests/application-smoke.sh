@@ -27,8 +27,8 @@ node "$tests/vite-reload.mjs"
 
 ./sail down
 scratch=$(mktemp -d)
-mv package.json "$scratch/"
-trap 'mv "$scratch/package.json" package.json; rmdir "$scratch"' EXIT
+mv vite.config.ts "$scratch/"
+trap 'mv "$scratch/vite.config.ts" vite.config.ts; rmdir "$scratch"' EXIT
 ./sail up -d --wait --wait-timeout 180
 curl -fsS -o /dev/null "http://localhost:$APP_PORT/up"
 test ! -f public/hot
