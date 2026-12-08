@@ -1,6 +1,19 @@
 # Release Notes
 
-## [Unreleased](https://github.com/laravel/sail/compare/v1.71.0...1.x)
+## [Unreleased](https://github.com/laravel/sail/compare/v1.72.0...1.x)
+
+## [v1.72.0](https://github.com/laravel/sail/compare/v1.71.0...v1.72.0) - 2026-12-07
+
+### What's Changed
+
+* [1.x] Add PHP 8.6 Support by [@negoziator](https://github.com/negoziator) in https://github.com/laravel/sail/pull/907
+* Fallback to sail user when WWWUSER is unset in start-container by [@mkantautas](https://github.com/mkantautas) in https://github.com/laravel/sail/pull/909
+
+### New Contributors
+
+* [@mkantautas](https://github.com/mkantautas) made their first contribution in https://github.com/laravel/sail/pull/909
+
+**Full Changelog**: https://github.com/laravel/sail/compare/v1.71.0...v1.72.0
 
 ## [v1.71.0](https://github.com/laravel/sail/compare/v1.70.0...v1.71.0) - 2026-11-11
 
